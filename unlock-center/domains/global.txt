@@ -853,6 +853,8 @@ nicoseiga.jp
 nomadlandmovie.ch
 np-edge.itunes.apple.com
 o1158394.ingest.us.sentry.io
+o207216.ingest.sentry.io
+o207216.ingest.us.sentry.io
 o33249.ingest.sentry.io
 o33249.ingest.us.sentry.io
 oaistatsig.com
@@ -934,6 +936,7 @@ rprimelab.com
 s-adashx.ut.youku.com
 s.team
 scdn.co
+searchgpt.com
 searchlightpictures.com
 sentry.music.163.com
 setantasports.com

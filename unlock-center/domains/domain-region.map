@@ -2,7 +2,7 @@
 # format: domain<TAB>class<TAB>region
 # class: global | regional | ai
 # region: area id or - for global/ai
-# generated entries: 1767 (global=1153 regional=592 ai=22)
+# generated entries: 1771 (global=1156 regional=592 ai=23)
 # sources: unlock/all.txt + geosite + Rules Domain + 1-stream
 0c86e2d1-madman-com-au.akamaized.net	regional	au
 10.com.au	regional	au
@@ -1290,6 +1290,8 @@ ntdofifreetv-tgc.cdn.hinet.net	regional	tw
 ntdofifreevcpc-tgc.cdn.hinet.net	regional	tw
 nxtv.jp	regional	jp
 o1158394.ingest.us.sentry.io	global	-
+o207216.ingest.sentry.io	global	-
+o207216.ingest.us.sentry.io	global	-
 o33249.ingest.sentry.io	global	-
 o33249.ingest.us.sentry.io	global	-
 oaistatic.com	ai	-
@@ -1311,6 +1313,7 @@ openaiassets.blob.core.windows.net	ai	-
 openaicom-api-bdcpf8c6d2e9atf6.z01.azurefd.net	ai	-
 openaicom.imgix.net	ai	-
 openaicomproductionae4b.blob.core.windows.net	ai	-
+openaimerge.com	ai	-
 optus.com.au	regional	au
 optusdigital.com	regional	au
 optusnet.com.au	regional	au
@@ -1434,6 +1437,7 @@ scdn.co	global	-
 screens-lab.jp	regional	jp
 scvm1sc0-ssm.anycast.nagra.com	regional	sg
 sdk.iad-03.braze.com	regional	us
+searchgpt.com	global	-
 searchlightpictures.com	global	-
 sentry.music.163.com	global	-
 servd-anthropic-website.b-cdn.net	ai	-
