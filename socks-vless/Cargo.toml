@@ -1,0 +1,37 @@
+[package]
+name = "socks-vless"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Multi-inbound SOCKS5 and Xray VLESS Encryption proxy"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "socks-vless"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+clap = { version = "4", features = ["derive"] }
+fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+blake3 = "1"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+aes = "0.8"
+ctr = "0.9"
+cipher = "0.4"
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "v5"] }
+hickory-resolver = { version = "0.25", features = ["https-ring", "webpki-roots"] }
+http = "1"
+url = "2"
+thiserror = "2"

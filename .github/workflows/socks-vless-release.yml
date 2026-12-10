@@ -1,0 +1,54 @@
+name: socks-vless release
+
+on:
+  push:
+    tags: ["socks-vless-v*"]
+    paths: ["socks-vless/**", ".github/workflows/socks-vless-release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: socks-vless
+      - name: Install musl cross tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          fi
+      - name: Build static binary
+        working-directory: socks-vless
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          bin=socks-vless/target/${{ matrix.target }}/release/socks-vless
+          stage="socks-vless-${{ matrix.target }}"
+          mkdir -p "$stage"
+          cp "$bin" socks-vless/config.example.yaml socks-vless/deploy.sh socks-vless/README.md "$stage/"
+          chmod 755 "$stage/socks-vless" "$stage/deploy.sh"
+          tar -C "$stage" -czf "$stage.tar.gz" .
+          sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/socks-vless-v')
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            socks-vless-*.tar.gz
+            socks-vless-*.tar.gz.sha256

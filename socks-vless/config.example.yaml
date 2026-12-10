@@ -1,0 +1,75 @@
+# socks-vless 单文件配置。
+# TCP 拥塞控制、缓冲区和其它 socket 参数不在这里设置，全部交给操作系统。
+
+log:
+  level: info                 # error、warn、info、debug、trace
+
+runtime:
+  worker_threads: 0           # 0 表示 Tokio 按 CPU 数选择；不修改系统 TCP 参数
+
+dns:
+  doh: https://dns.google/dns-query
+  bootstrap: ["8.8.8.8", "1.1.1.1"]   # 解析 DoH 域名所用的引导地址
+  timeout_ms: 3000
+  retries: 2
+  cache_ttl_seconds: 300
+
+inbounds:
+  # 本地 SOCKS5，按 routing 纯转换为 VLESS ENC 出站。
+  - protocol: socks
+    tag: socks-to-vless
+    listen: 127.0.0.1
+    port: 1080
+    authentication:
+      method: none            # 或 method: password / username / password
+    udp: false
+    outbound: vless-out
+
+  # 完整 SOCKS5 服务，默认直连；规则仍可把部分目标转到 ENC 出站。
+  - protocol: socks
+    tag: socks-server
+    listen: 0.0.0.0
+    port: 1081
+    authentication:
+      method: password
+      username: user
+      password: pass
+    udp: true                 # UDP ASSOCIATE 仅支持 direct 出站
+    outbound: direct
+
+  # VLESS ENC 服务入站。decryption 是服务端私钥串。
+  - protocol: vless-enc
+    tag: vless-in
+    listen: 0.0.0.0
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    # 32 字节示例私钥，仅用于通过配置校验；部署时用 deploy.sh generate 替换。
+    decryption: mlkem768x25519plus.xorpub.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    network: tcp
+    outbound: direct
+
+outbounds:
+  - protocol: direct
+    tag: direct
+
+  # encryption 是客户端公钥串，必须与服务端 decryption 成对。
+  - protocol: vless-enc
+    tag: vless-out
+    address: example.com
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    # 对应上面示例私钥的 X25519 公钥；生产配置必须成对重新生成。
+    encryption: mlkem768x25519plus.xorpub.0rtt.qRVsqEt3L0l9R2ZxY8mGfYkQj3mUoP0nB7cVwQ2sT1A
+    network: tcp
+
+routing:
+  rules:
+    - inbound: [socks-to-vless]
+      domain: [direct.example]
+      outbound: direct
+    - inbound: [socks-server]
+      domain: [proxy.example]
+      port: [443]
+      outbound: vless-out
+    - ip: [192.0.2.10]
+      outbound: vless-out
