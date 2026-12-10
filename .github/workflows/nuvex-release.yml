@@ -1,9 +1,9 @@
-name: socks-vless release
+name: nuvex release
 
 on:
   push:
-    tags: ["socks-vless-v*"]
-    paths: ["socks-vless/**", ".github/workflows/socks-vless-release.yml"]
+    tags: ["nuvex-v*"]
+    paths: ["nuvex/**", ".github/workflows/nuvex-release.yml"]
   workflow_dispatch:
 
 permissions:
@@ -26,7 +26,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: socks-vless
+          workspaces: nuvex
       - name: Install musl cross tools
         run: |
           sudo apt-get update
@@ -35,26 +35,26 @@ jobs:
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
           fi
       - name: Run tests and lint
-        working-directory: socks-vless
+        working-directory: nuvex
         run: |
           cargo test --locked --all-targets
           cargo clippy --locked --all-targets -- -D warnings
       - name: Build static binary
-        working-directory: socks-vless
+        working-directory: nuvex
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package
         run: |
-          bin=socks-vless/target/${{ matrix.target }}/release/socks-vless
-          stage="socks-vless-${{ matrix.target }}"
+          bin=nuvex/target/${{ matrix.target }}/release/nuvex
+          stage="nuvex-${{ matrix.target }}"
           mkdir -p "$stage"
-          cp "$bin" socks-vless/config.example.yaml socks-vless/deploy.sh socks-vless/README.md "$stage/"
-          chmod 755 "$stage/socks-vless" "$stage/deploy.sh"
+          cp "$bin" nuvex/config.example.yaml nuvex/deploy.sh nuvex/nuvex-easy nuvex/README.md "$stage/"
+          chmod 755 "$stage/nuvex" "$stage/deploy.sh" "$stage/nuvex-easy"
           tar -C "$stage" -czf "$stage.tar.gz" .
           sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
       - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/socks-vless-v')
+        if: startsWith(github.ref, 'refs/tags/nuvex-v')
         with:
           tag_name: ${{ github.ref_name }}
           files: |
-            socks-vless-*.tar.gz
-            socks-vless-*.tar.gz.sha256
+            nuvex-*.tar.gz
+            nuvex-*.tar.gz.sha256

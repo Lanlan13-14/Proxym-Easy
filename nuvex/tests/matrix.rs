@@ -1,7 +1,7 @@
-use socks_vless::config::Config;
-use socks_vless::router::Destination;
-use socks_vless::socks5;
-use socks_vless::vless_enc::{self, ClientInstance};
+use nuvex::config::Config;
+use nuvex::router::Destination;
+use nuvex::socks5;
+use nuvex::vless_enc::{self, ClientInstance};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -87,7 +87,7 @@ fn start(inbound: &str, outbound: &str, port: u16, upstream: u16) {
     let path = std::env::temp_dir().join(format!("sv-{inbound}-{outbound}-{port}.yaml"));
     std::fs::write(&path, &text).unwrap();
     let log = std::fs::File::create(path.with_extension("log")).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_socks-vless"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_nuvex"))
         .arg("--child")
         .arg(&path)
         .stdout(log.try_clone().unwrap())
@@ -132,10 +132,7 @@ async fn child() {
     println!("CHILD_SERVING");
     println!(
         "SERVE_RESULT {:?}",
-        socks_vless::serve(config)
-            .await
-            .err()
-            .map(|e| e.to_string())
+        nuvex::serve(config).await.err().map(|e| e.to_string())
     );
 }
 
@@ -211,7 +208,7 @@ async fn check_udp(inbound: &str, port: u16, target: u16) {
     }
 }
 
-async fn vless(stream: &mut TcpStream, port: u16, udp: bool) -> socks_vless::vless_enc::Session {
+async fn vless(stream: &mut TcpStream, port: u16, udp: bool) -> nuvex::vless_enc::Session {
     let client = ClientInstance::new(&vless_enc::parse_encryption(CLIENT, true).unwrap()).unwrap();
     let mut session = client.handshake(stream).await.unwrap();
     let id = vless_enc::parse_uuid(UUID).unwrap();

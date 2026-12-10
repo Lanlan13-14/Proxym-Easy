@@ -128,6 +128,12 @@ pub struct VlessEncInbound {
     pub port: u16,
     pub uuid: String,
     pub decryption: String,
+    #[serde(default)]
+    pub encryption: Option<String>,
+    #[serde(default)]
+    pub share_host: Option<String>,
+    #[serde(default)]
+    pub remark: Option<String>,
     #[serde(default = "default_network")]
     pub network: String,
     pub outbound: String,
@@ -334,7 +340,7 @@ pub fn default_path() -> PathBuf {
     if local.is_file() {
         local
     } else {
-        PathBuf::from("/etc/socks-vless/config.yaml")
+        PathBuf::from("/etc/nuvex/config.yaml")
     }
 }
 

@@ -1,6 +1,8 @@
-# socks-vless
+# Nuvex
 
-基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。
+Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。
+
+安装后，在终端输入 **`nuvex-easy`**，即可进入统一管理界面。界面支持 **English、简体中文、繁体中文**，可完成安装、协议绑定查看、ENC 入站生成与 URI 输出、配置编辑和校验、服务启动/停止/重启、状态、日志、升级与卸载。
 
 | 入站 \ 出站 | `direct` | `socks` | `vless-enc` |
 |---|---:|---:|---:|
@@ -11,45 +13,78 @@
 
 ## 一键部署
 
-推荐系统：带 systemd 的 Linux `x86_64` 或 `aarch64`。需要 root、curl、tar、sha256sum、python3；从源码构建时还需 Rust 1.85 或更高版本。
+**不需要克隆仓库。** 在带 systemd 的 Linux `x86_64` 或 `aarch64` 上，直接执行：
 
 ```sh
-git clone https://github.com/Lanlan13-14/Proxym-Easy.git
-cd Proxym-Easy/socks-vless
+curl -fsSL https://raw.githubusercontent.com/Lanlan13-14/Proxym-Easy/main/nuvex/deploy.sh | sudo sh
+```
+
+或先下载再运行：
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/Lanlan13-14/Proxym-Easy/main/nuvex/deploy.sh
 chmod +x deploy.sh
 sudo ./deploy.sh install
 ```
 
-`install` 自动选择 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl` Release，校验 `.sha256` 后安装二进制、示例配置、脚本及 systemd 服务。
+脚本自动检测架构，下载对应的 musl Release，校验 `.sha256`，安装 Nuvex、`nuvex-easy`、配置样例、管理脚本和 systemd 服务。系统依赖：root、curl、tar、sha256sum、python3。指定版本可执行 `VERSION=nuvex-v1.0.0 sudo -E ./deploy.sh install`。
+
+安装后只需：
 
 ```sh
-sudo ./deploy.sh start      # systemctl enable --now socks-vless
-sudo ./deploy.sh status
-sudo ./deploy.sh logs       # journalctl -u socks-vless -f
-sudo ./deploy.sh check      # 校验配置，不启动服务
+nuvex-easy
+```
+
+这就是三语管理界面。所有功能都可以在这里完成，不必再次下载仓库。
+
+- `↑/↓` 或 `j/k` 选择，`Enter` 执行，`l` 切换 **English / 简体中文 / 繁体中文**。
+- 安装、生成 ENC、编辑配置、启动、停止、重启、查看状态、实时日志、更新、卸载均在同一菜单内。
+- 更新和卸载会显示确认提示；`y` 或 Enter 确认，`Esc` 或 `n` 取消。
+
+从源码构建时才需要仓库：
+
+```sh
+nuvex-easy                # 三语统一管理界面（全部功能）
+nuvex-easy start          # 等同于 deploy.sh start，启动并启用服务
+nuvex-easy status
+nuvex-easy check
+nuvex-easy logs
+nuvex-easy generate ...   # 不使用界面时也可直接生成 ENC 入站
 ```
 
 从源码安装：
 
 ```sh
-cd Proxym-Easy/socks-vless
+cd Proxym-Easy/nuvex
 cargo build --locked --release
 sudo ./deploy.sh build-install
+nuvex-easy
 ```
 
 默认位置：
 
-- 程序：`/usr/local/bin/socks-vless`
-- 配置：`/etc/socks-vless/config.yaml`
-- 管理脚本：`/etc/socks-vless/deploy.sh`
-- 服务：`/etc/systemd/system/socks-vless.service`
+- 代理程序：`/usr/local/bin/nuvex`
+- 统一管理入口：`/usr/local/bin/nuvex-easy`
+- 配置：`/etc/nuvex/config.yaml`
+- 管理脚本：`/etc/nuvex/deploy.sh`
+- 服务：`/etc/systemd/system/nuvex.service`
+
+## Nuvex Easy 界面
+
+- `↑/↓` 或 `j/k` 选择，`Enter` 执行，`l` 在英语、简体中文、繁体中文之间切换。
+- 安装 Release 或本地构建后，可在同一界面管理服务。
+- “生成 ENC 入站与 URI”逐项输入监听地址、端口、标签、外观、认证算法、RTT、票据、双向 padding、出站、分享地址和备注；完成后写入 YAML 并显示 URI。
+- 配置编辑和实时日志会暂时退出界面，返回普通终端；退出编辑器或按 `Ctrl-C` 停止日志后自动回到界面。
+- 服务安装/更新/卸载需要 root；查看配置与协议绑定不需要 root。
+- “更新”下载最新 Release、校验 SHA-256、同目录原子替换二进制并重启服务。
+- “卸载”停止并禁用服务，删除 `/usr/local/bin/nuvex`、`/usr/local/bin/nuvex-easy` 和 systemd 服务，保留 `/etc/nuvex/config.yaml`。
 
 ## ENC 入站生成与管理
 
 生成 VLESS ENC 入站、写入 YAML 并输出可复制 URI：
 
 ```sh
-sudo /etc/socks-vless/deploy.sh generate \
+sudo /etc/nuvex/deploy.sh generate \
   --listen 0.0.0.0 --port 443 --tag enc-main \
   --appearance xorpub --auth mlkem768 --rtt 0rtt --ticket 600s \
   --outbound direct --host 203.0.113.10 --remark "香港节点"
@@ -62,14 +97,14 @@ sudo /etc/socks-vless/deploy.sh generate \
 管理命令：
 
 ```sh
-sudo /etc/socks-vless/deploy.sh restart
-sudo /etc/socks-vless/deploy.sh update       # 拉取最新 Release 并重启
-sudo /etc/socks-vless/deploy.sh uninstall    # 删除二进制和服务，保留配置
+sudo /etc/nuvex/deploy.sh restart
+sudo /etc/nuvex/deploy.sh update       # 拉取最新 Release 并重启
+sudo /etc/nuvex/deploy.sh uninstall    # 删除二进制和服务，保留配置
 ```
 
 ## 配置参数
 
-先复制 `config.example.yaml`，再用 `socks-vless --config config.yaml --check` 校验。未指定 `-c/--config` 时，先找当前目录 `config.yaml`，再找 `/etc/socks-vless/config.yaml`。
+先复制 `config.example.yaml`，再用 `nuvex --config config.yaml --check` 校验。未指定 `-c/--config` 时，先找当前目录 `config.yaml`，再找 `/etc/nuvex/config.yaml`。
 
 ```yaml
 log:
@@ -125,6 +160,9 @@ routing:
 | `inbounds[].udp` | 是否接受 SOCKS5 `UDP ASSOCIATE` |
 | `inbounds[].uuid` | VLESS ENC 入站接受的 UUID |
 | `inbounds[].decryption` | VLESS ENC 服务端私钥串，与客户端 `encryption` 配对 |
+| `inbounds[].encryption` | 可选的 URI 客户端公钥串，由生成向导保存，供 `nuvex uri` 使用 |
+| `inbounds[].share_host` | 可选的分享地址，供 `nuvex uri` 复现 URI |
+| `inbounds[].remark` | 可选的节点备注，供 URI 使用 |
 | `inbounds[].network` | 当前仅支持 `tcp` |
 | `inbounds[].outbound` | 此入站默认出站标签，形成一对一转发关系 |
 | `outbounds[].protocol` | `direct`、`socks` 或 `vless-enc` |
@@ -154,9 +192,9 @@ routing:
 ```sh
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
-cargo run --locked --bin socks-vless -- --config config.example.yaml --check
+cargo run --locked --bin nuvex -- --config config.example.yaml --check
 ```
 
 集成测试 `tests/matrix.rs` 会启动本地 TCP/UDP 目标与上游节点，逐条验证六种转换。
 
-推送 `socks-vless-v*` tag，且 `socks-vless/**` 或对应工作流发生变化时，GitHub Actions 构建两个 Linux musl 静态二进制，并发布 `.tar.gz`、`.sha256`、配置样例、部署脚本和 README。
+推送 `nuvex-v*` tag，且 `nuvex/**` 或对应工作流发生变化时，GitHub Actions 构建两个 Linux musl 静态二进制，并发布 `.tar.gz`、`.sha256`、配置样例、部署脚本和 README。

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Nuvex Easy: unified terminal entry point.
+set -eu
+BIN="${NUVEX_BIN:-/usr/local/bin/nuvex}"
+CONFIG="${NUVEX_CONFIG:-/etc/nuvex/config.yaml}"
+SCRIPT="${NUVEX_SCRIPT:-/etc/nuvex/deploy.sh}"
+export NUVEX_CONFIG="$CONFIG" NUVEX_SCRIPT="$SCRIPT"
+if [ "$#" -eq 0 ] || [ "${1:-}" = tui ]; then
+    if [ -x "$BIN" ]; then
+        exec "$BIN" tui --config "$CONFIG"
+    fi
+    exec "$SCRIPT" tui
+fi
+exec "$SCRIPT" "$@"

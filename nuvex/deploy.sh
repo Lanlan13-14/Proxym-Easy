@@ -3,10 +3,11 @@ set -eu
 
 REPO="Lanlan13-14/Proxym-Easy"
 PREFIX="${PREFIX:-/usr/local/bin}"
-CONFIG_DIR="${CONFIG_DIR:-/etc/socks-vless}"
-CONFIG="${CONFIG:-$CONFIG_DIR/config.yaml}"
-SERVICE="socks-vless"
-BIN="$PREFIX/socks-vless"
+CONFIG_DIR="${CONFIG_DIR:-${NUVEX_CONFIG_DIR:-/etc/nuvex}}"
+CONFIG="${CONFIG:-${NUVEX_CONFIG:-$CONFIG_DIR/config.yaml}}"
+SERVICE="nuvex"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+BIN="${NUVEX_BIN:-$PREFIX/nuvex}"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -40,12 +41,13 @@ generate_material() {
 }
 
 write_inbound() {
-    tag=$1; listen=$2; port=$3; uuid=$4; decryption=$5; outbound=$6
+    tag=$1; listen=$2; port=$3; uuid=$4; decryption=$5; outbound=$6; encryption=$7; share_host=$8; remark=$9
     mkdir -p "$CONFIG_DIR"
     if [ ! -f "$CONFIG" ]; then cp "$CONFIG_DIR/config.example.yaml" "$CONFIG" 2>/dev/null || cp config.example.yaml "$CONFIG"; fi
     tag_q=$(yaml_quote "$tag"); listen_q=$(yaml_quote "$listen"); uuid_q=$(yaml_quote "$uuid")
     dec_q=$(yaml_quote "$decryption"); out_q=$(yaml_quote "$outbound")
-    CONFIG_PATH="$CONFIG" TAG="$tag_q" LISTEN="$listen_q" PORT="$port" UUID="$uuid_q" DECRYPTION="$dec_q" OUTBOUND="$out_q" \
+    enc_q=$(yaml_quote "$encryption"); host_q=$(yaml_quote "$share_host"); remark_q=$(yaml_quote "$remark")
+    CONFIG_PATH="$CONFIG" TAG="$tag_q" LISTEN="$listen_q" PORT="$port" UUID="$uuid_q" DECRYPTION="$dec_q" OUTBOUND="$out_q" ENCRYPTION="$enc_q" SHARE_HOST="$host_q" REMARK="$remark_q" \
     python3 - <<'PY'
 import os
 from pathlib import Path
@@ -58,6 +60,9 @@ block = (
     f"    port: {os.environ['PORT']}\n"
     f"    uuid: \"{os.environ['UUID']}\"\n"
     f"    decryption: \"{os.environ['DECRYPTION']}\"\n"
+    f"    encryption: \"{os.environ['ENCRYPTION']}\"\n"
+    f"    share_host: \"{os.environ['SHARE_HOST']}\"\n"
+    f"    remark: \"{os.environ['REMARK']}\"\n"
     "    network: tcp\n"
     f"    outbound: \"{os.environ['OUTBOUND']}\"\n"
 )
@@ -91,7 +96,7 @@ cmd_generate() {
     decryption=$(printf '%s\n' "$material" | awk -F= '/^decryption=/{print substr($0,12)}')
     encryption=$(printf '%s\n' "$material" | awk -F= '/^encryption=/{print substr($0,12)}')
     [ -n "$uuid" ] && [ -n "$decryption" ] && [ -n "$encryption" ] || die "key generation returned incomplete material"
-    write_inbound "$tag" "$listen" "$port" "$uuid" "$decryption" "$outbound"
+    write_inbound "$tag" "$listen" "$port" "$uuid" "$decryption" "$outbound" "$encryption" "$host" "$remark"
     printf 'server decryption: %s\nclient encryption: %s\n' "$decryption" "$encryption"
     print_generated_uri "$uuid" "$host" "$port" "$encryption" "$remark"
     printf 'written: %s\n' "$CONFIG"
@@ -102,21 +107,28 @@ cmd_install() {
     target=$(arch_name)
     version=${VERSION:-latest}
     stage=$(mktemp -d)
-    archive="$stage/socks-vless-$target.tar.gz"
-    url="https://github.com/$REPO/releases/download/$version/socks-vless-$target.tar.gz"
-    if [ "$version" = latest ]; then
+    trap 'rm -rf "$stage"' EXIT HUP INT TERM
+    archive="$stage/nuvex-$target.tar.gz"
+    release_base=${RELEASE_BASE_URL:-"https://github.com/$REPO/releases/download"}
+    url="$release_base/$version/nuvex-$target.tar.gz"
+    if [ "$version" = latest ] && [ -z "${RELEASE_BASE_URL:-}" ]; then
         url=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=20" | python3 -c 'import json,sys; releases=json.load(sys.stdin); target=sys.argv[1]
 for release in releases:
     for asset in release.get("assets", []):
-        if asset["name"]==f"socks-vless-{target}.tar.gz": print(asset["browser_download_url"]); raise SystemExit
-raise SystemExit(1)' "$target") || die "no socks-vless release asset for $target"
+        if asset["name"]==f"nuvex-{target}.tar.gz": print(asset["browser_download_url"]); raise SystemExit
+raise SystemExit(1)' "$target") || die "no nuvex release asset for $target"
     fi
     curl -fL --retry 3 -o "$archive" "$url"
     curl -fsSL "$url.sha256" -o "$archive.sha256"
     (cd "$stage" && sha256sum -c "$archive.sha256")
     tar -C "$stage" -xzf "$archive"
-    install -m 755 "$stage/socks-vless" "$BIN"
-    install -m 755 "$stage/deploy.sh" "$CONFIG_DIR/deploy.sh" 2>/dev/null || { mkdir -p "$CONFIG_DIR"; install -m 755 "$stage/deploy.sh" "$CONFIG_DIR/deploy.sh"; }
+    mkdir -p "$PREFIX" "$CONFIG_DIR"
+    install -m 755 "$stage/nuvex" "$BIN.new"
+    mv -f "$BIN.new" "$BIN"
+    install -m 755 "$stage/nuvex-easy" "$PREFIX/nuvex-easy.new"
+    mv -f "$PREFIX/nuvex-easy.new" "$PREFIX/nuvex-easy"
+    install -m 755 "$stage/deploy.sh" "$CONFIG_DIR/deploy.sh"
+    install -m 755 "$stage/nuvex-easy" "$PREFIX/nuvex-easy"
     [ -f "$CONFIG" ] || install -m 600 "$stage/config.example.yaml" "$CONFIG"
     write_service
     systemctl daemon-reload
@@ -125,9 +137,10 @@ raise SystemExit(1)' "$target") || die "no socks-vless release asset for $target
 
 write_service() {
     need_root
-    cat > "/etc/systemd/system/$SERVICE.service" <<EOF
+    mkdir -p "$SYSTEMD_DIR"
+    cat > "$SYSTEMD_DIR/$SERVICE.service" <<EOF
 [Unit]
-Description=socks-vless proxy
+Description=nuvex proxy
 After=network-online.target
 Wants=network-online.target
 
@@ -147,7 +160,8 @@ EOF
 cmd_build_install() {
     need_root
     cargo build --locked --release
-    install -m 755 target/release/socks-vless "$BIN"
+    install -m 755 target/release/nuvex "$BIN"
+    install -m 755 nuvex-easy "$PREFIX/nuvex-easy"
     mkdir -p "$CONFIG_DIR"
     [ -f "$CONFIG" ] || install -m 600 config.example.yaml "$CONFIG"
     install -m 755 deploy.sh "$CONFIG_DIR/deploy.sh"
@@ -163,6 +177,17 @@ cmd_status() { systemctl status "$SERVICE" --no-pager; }
 cmd_logs() { journalctl -u "$SERVICE" -f; }
 cmd_check() { "$BIN" --config "$CONFIG" --check; }
 
+cmd_uri() {
+    [ -f "$CONFIG" ] || die "config does not exist: $CONFIG"
+    "$BIN" uri --config "$CONFIG"
+}
+
+cmd_tui() {
+    if [ -x "$BIN" ]; then exec "$BIN" tui --config "$CONFIG"; fi
+    if [ -x "$PREFIX/nuvex-easy" ]; then exec "$PREFIX/nuvex-easy" tui; fi
+    die "Nuvex binary is not installed; run install or build-install first"
+}
+
 cmd_update() {
     need_root
     cmd_install
@@ -172,19 +197,19 @@ cmd_update() {
 cmd_uninstall() {
     need_root
     systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
-    rm -f "/etc/systemd/system/$SERVICE.service" "$BIN"
+    rm -f "$SYSTEMD_DIR/$SERVICE.service" "$BIN" "$PREFIX/nuvex-easy"
     systemctl daemon-reload
     printf 'binary and service removed; config retained at %s\n' "$CONFIG"
 }
 
 interactive() {
-    printf '%s\n' 'socks-vless manager' '[1] install release' '[2] install local build' '[3] generate ENC inbound and URI' '[4] start' '[5] stop' '[6] restart' '[7] status' '[8] logs' '[9] check config' '[10] update' '[11] uninstall' '[0] exit'
+    printf '%s\n' 'Nuvex Easy manager' '[1] Open TUI / 打开管理界面 / 開啟管理介面' '[2] Install Release' '[3] Install local build' '[4] Generate ENC inbound and URI' '[5] Start' '[6] Stop' '[7] Restart' '[8] Status' '[9] Logs' '[10] Check config' '[11] Update' '[12] Uninstall' '[0] Exit'
     printf 'choice: '
     read -r choice || exit 0
     case "$choice" in
-        1) cmd_install ;; 2) cmd_build_install ;; 3) interactive_generate ;; 4) service_action start ;;
-        5) service_action stop ;; 6) service_action restart ;; 7) cmd_status ;; 8) cmd_logs ;;
-        9) cmd_check ;; 10) cmd_update ;; 11) cmd_uninstall ;; 0) exit 0 ;; *) die "invalid choice" ;;
+        1) cmd_tui ;; 2) cmd_install ;; 3) cmd_build_install ;; 4) interactive_generate ;; 5) service_action start ;;
+        6) service_action stop ;; 7) service_action restart ;; 8) cmd_status ;; 9) cmd_logs ;;
+        10) cmd_check ;; 11) cmd_update ;; 12) cmd_uninstall ;; 0) exit 0 ;; *) die "invalid choice" ;;
     esac
 }
 
@@ -206,7 +231,10 @@ usage() {
     cat <<'EOF'
 usage: deploy.sh <command>
 
-install | build-install | generate | start | stop | restart | status | logs | check | update | uninstall
+install | build-install | generate | start | stop | restart | status | logs | uri | check | update | uninstall | tui
+
+update: download the latest matching Nuvex Release, verify sha256, atomically replace the binary, and restart the service.
+uninstall: stop and disable the service, remove the service and both commands, and keep /etc/nuvex/config.yaml.
 
 generate options, as variables or flags:
   --listen --port --tag --appearance native|xorpub|random --auth x25519|mlkem768
@@ -230,6 +258,11 @@ done
 
 command=${1:-interactive}
 shift || true
+if [ "$command" = install ] && [ ! -t 0 ]; then
+    cmd_install
+    printf '%s\n' 'Nuvex installed. Run: nuvex-easy'
+    exit 0
+fi
 if [ "$command" = generate ]; then
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -245,6 +278,6 @@ fi
 case "$command" in
     install) cmd_install ;; build-install) cmd_build_install ;; generate) cmd_generate ;;
     start|stop|restart) service_action "$command" ;; status) cmd_status ;; logs) cmd_logs ;;
-    check) cmd_check ;; update) cmd_update ;; uninstall) cmd_uninstall ;;
+    check) cmd_check ;; update) cmd_update ;; uninstall) cmd_uninstall ;; uri) cmd_uri ;; tui) cmd_tui ;;
     interactive) interactive ;; *) usage; exit 2 ;;
 esac

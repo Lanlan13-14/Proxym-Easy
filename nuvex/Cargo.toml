@@ -1,5 +1,5 @@
 [package]
-name = "socks-vless"
+name = "nuvex"
 version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
@@ -8,11 +8,11 @@ license = "MIT"
 publish = false
 
 [lib]
-name = "socks_vless"
+name = "nuvex"
 path = "src/lib.rs"
 
 [[bin]]
-name = "socks-vless"
+name = "nuvex"
 path = "src/main.rs"
 
 [dependencies]
@@ -39,3 +39,5 @@ hickory-resolver = { version = "0.25", features = ["https-ring", "webpki-roots"]
 http = "1"
 url = "2"
 thiserror = "2"
+ratatui = "0.29"
+crossterm = "0.28"

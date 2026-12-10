@@ -1,4 +1,4 @@
-# socks-vless 单文件配置。
+# nuvex 单文件配置。
 # TCP 拥塞控制、缓冲区和其它 socket 参数不在这里设置，全部交给操作系统。
 
 log:

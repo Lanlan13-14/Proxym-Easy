@@ -3,7 +3,9 @@ pub mod config;
 pub mod dns;
 pub mod router;
 pub mod socks5;
+pub mod tui;
 pub mod vless_enc;
+
 pub use config::Config;
 
 use crate::config::{Inbound, Outbound, SocksAuth};
