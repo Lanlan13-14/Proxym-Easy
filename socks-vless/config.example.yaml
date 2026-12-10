@@ -34,7 +34,7 @@ inbounds:
       method: password
       username: user
       password: pass
-    udp: true                 # UDP ASSOCIATE 仅支持 direct 出站
+    udp: true                 # UDP ASSOCIATE；direct 直连，vless-enc 使用 XUDP
     outbound: direct
 
   # VLESS ENC 服务入站。decryption 是服务端私钥串。

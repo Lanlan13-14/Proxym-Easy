@@ -145,6 +145,24 @@ fn closed(error: std::io::Error) -> SocksError {
     if error.kind() == std::io::ErrorKind::UnexpectedEof { SocksError::Closed } else { SocksError::Io(error) }
 }
 
+pub fn encode_udp_packet(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 0, 0];
+    if let Ok(IpAddr::V4(ip)) = host.parse() {
+        out.push(1);
+        out.extend_from_slice(&ip.octets());
+    } else if let Ok(IpAddr::V6(ip)) = host.parse() {
+        out.push(4);
+        out.extend_from_slice(&ip.octets());
+    } else {
+        out.push(3);
+        out.push(host.len() as u8);
+        out.extend_from_slice(host.as_bytes());
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
 pub fn decode_udp_packet(packet: &[u8]) -> SocksResult<(String, u16, Vec<u8>)> {
     if packet.len() < 10 || packet[2] != 0 {
         return Err(SocksError::AddressType(0));

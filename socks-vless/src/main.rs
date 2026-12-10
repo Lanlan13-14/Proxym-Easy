@@ -5,6 +5,7 @@ mod router;
 mod socks5;
 mod vless_enc;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -233,17 +234,69 @@ async fn handle_vless(
     if request.uuid != expected_uuid {
         return Err("VLESS UUID rejected".into());
     }
-    if request.command != COMMAND_TCP {
-        return Err("only VLESS TCP is implemented".into());
+    if request.command != COMMAND_TCP && request.command != vless_enc::COMMAND_UDP {
+        return Err("unsupported VLESS command".into());
     }
-    let destination = Destination { host: request.address, port: request.port };
+    let destination = Destination { host: request.address.clone(), port: request.port };
     let outbound = router.select(&inbound, &destination).clone();
     let mut remote = open_outbound(&outbound, &destination, &dns).await?;
     session.write_record(&mut client, &vless_enc::encode_response()).await?;
+    if request.command == vless_enc::COMMAND_UDP {
+        return relay_vless_xudp(client, session, request, header[consumed..].to_vec(), remote, &dns).await;
+    }
     if consumed < header.len() {
         remote.write(&header[consumed..]).await?;
     }
     relay(ClientSide::Encrypted { stream: client, session }, remote).await
+}
+
+async fn relay_vless_xudp(
+    mut client: TcpStream,
+    mut session: Session,
+    request: VlessRequest,
+    initial: Vec<u8>,
+    mut remote: RemoteLink,
+    dns: &DnsClient,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    let target = match &remote {
+        RemoteLink::Plain(_) => {
+            let address = dns.resolve(&request.address).await?.into_iter().next().ok_or("DNS returned no UDP address")?;
+            Some(SocketAddr::from((address, request.port)))
+        }
+        RemoteLink::Encrypted { .. } => None,
+    };
+    let mut pending = initial;
+    let mut response = vec![0u8; 65_535];
+    loop {
+        while !pending.is_empty() {
+            let (payload, consumed) = vless_enc::decode_xudp_packet(&pending)?;
+            match &mut remote {
+                RemoteLink::Plain(_) => { socket.send_to(&payload, target.unwrap()).await?; }
+                RemoteLink::Encrypted { stream, session: remote_session } => {
+                    remote_session.write_record(stream, &vless_enc::encode_xudp_packet(&payload)?).await?;
+                }
+            }
+            pending.drain(..consumed);
+        }
+        tokio::select! {
+            record = session.read_record(&mut client) => pending = record?,
+            received = socket.recv(&mut response), if target.is_some() => {
+                let size = received?;
+                session.write_record(&mut client, &vless_enc::encode_xudp_packet(&response[..size])?).await?;
+            }
+            received = remote.read(), if target.is_none() => {
+                let Some(record) = received? else { break };
+                let mut packets = record;
+                while !packets.is_empty() {
+                    let (payload, consumed) = vless_enc::decode_xudp_packet(&packets)?;
+                    session.write_record(&mut client, &vless_enc::encode_xudp_packet(&payload)?).await?;
+                    packets.drain(..consumed);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 enum RemoteLink {
@@ -380,26 +433,77 @@ async fn udp_associate(
     let socket = UdpSocket::bind((control.local_addr()?.ip(), 0)).await?;
     socks5::reply_success(&mut control, socket.local_addr()?).await?;
     let expected = if request.host == "0.0.0.0" || request.host == "::" { peer } else { format!("{}:{}", request.host, request.port).parse()? };
+    let mut client = None;
+    let mut upstream = HashMap::<String, SocketAddr>::new();
+    let mut reverse = HashMap::<SocketAddr, (String, u16)>::new();
     let mut buffer = vec![0u8; 65_535];
     loop {
         tokio::select! {
             _ = control.read_u8() => break,
             received = socket.recv_from(&mut buffer) => {
                 let (size, from) = received?;
-                if from.ip() != expected.ip() { continue; }
-                let (host, port, payload) = socks5::decode_udp_packet(&buffer[..size])?;
-                let destination = Destination { host: host.clone(), port };
-                if !matches!(router.select(&inbound, &destination), Outbound::Direct(_)) {
-                    warn!("UDP associate only relays the direct outbound");
-                    continue;
+                if client.is_none() { client = Some(from); }
+                if from == client.unwrap() {
+                    if from.ip() != expected.ip() { continue; }
+                    let (host, port, payload) = socks5::decode_udp_packet(&buffer[..size])?;
+                    let destination = Destination { host: host.clone(), port };
+                    match router.select(&inbound, &destination) {
+                        Outbound::Direct(_) => relay_udp_direct(&socket, &dns, &host, port, &payload, &mut upstream, &mut reverse).await?,
+                        Outbound::VlessEnc(remote) => relay_udp_xudp(&socket, from, remote, &dns, &host, port, &payload).await?,
+                    }
+                } else if let Some((host, port)) = reverse.get(&from).cloned() {
+                    let packet = socks5::encode_udp_packet(&host, port, &buffer[..size]);
+                    socket.send_to(&packet, client.unwrap()).await?;
                 }
-                let address = dns.resolve(&host).await?.into_iter().next();
-                if let Some(address) = address {
-                    socket.send_to(&payload, (address, port)).await?;
-                }
-                let _ = from;
             }
         }
+    }
+    Ok(())
+}
+
+async fn relay_udp_direct(
+    socket: &UdpSocket,
+    dns: &DnsClient,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    upstream: &mut HashMap<String, SocketAddr>,
+    reverse: &mut HashMap<SocketAddr, (String, u16)>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let key = format!("{host}:{port}");
+    let address = if let Some(address) = upstream.get(&key).copied() {
+        address
+    } else {
+        let address = dns.resolve(host).await?.into_iter().next().ok_or("DNS returned no UDP address")?;
+        upstream.insert(key, SocketAddr::from((address, port)));
+        reverse.insert(SocketAddr::from((address, port)), (host.to_owned(), port));
+        SocketAddr::from((address, port))
+    };
+    socket.send_to(payload, address).await?;
+    Ok(())
+}
+
+async fn relay_udp_xudp(
+    socket: &UdpSocket,
+    client: SocketAddr,
+    remote: &config::VlessEncOutbound,
+    dns: &DnsClient,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let destination = Destination { host: host.to_owned(), port };
+    let (mut stream, mut session) = connect_vless(remote, &destination, dns).await?;
+    let request = vless_enc::VlessRequest::udp(vless_enc::parse_uuid(&remote.uuid)?, host, port);
+    session.write_record(&mut stream, &request.encode()).await?;
+    session.write_record(&mut stream, &vless_enc::encode_xudp_packet(payload)?).await?;
+    let response = session.read_record(&mut stream).await?;
+    if response.first().copied().unwrap_or(1) != 0 { return Err("VLESS UDP response rejected".into()); }
+    let mut incoming = session.read_record(&mut stream).await?;
+    while !incoming.is_empty() {
+        let (data, consumed) = vless_enc::decode_xudp_packet(&incoming)?;
+        socket.send_to(&socks5::encode_udp_packet(host, port, &data), client).await?;
+        incoming.drain(..consumed);
     }
     Ok(())
 }

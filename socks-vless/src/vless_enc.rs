@@ -968,11 +968,12 @@ impl Session {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VlessRequest { pub uuid: [u8; 16], pub command: u8, pub address: String, pub port: u16 }
 pub const COMMAND_TCP: u8 = 1;
-#[allow(dead_code)]
 pub const COMMAND_UDP: u8 = 2;
 
 impl VlessRequest {
-    pub fn tcp(uuid: [u8; 16], address: &str, port: u16) -> Self { Self { uuid, command: COMMAND_TCP, address: address.to_owned(), port } }
+    pub fn tcp(uuid: [u8; 16], address: &str, port: u16) -> Self { Self::new(uuid, COMMAND_TCP, address, port) }
+    pub fn udp(uuid: [u8; 16], address: &str, port: u16) -> Self { Self::new(uuid, COMMAND_UDP, address, port) }
+    fn new(uuid: [u8; 16], command: u8, address: &str, port: u16) -> Self { Self { uuid, command, address: address.to_owned(), port } }
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         out.push(0); out.extend_from_slice(&self.uuid); out.push(0); out.push(self.command);
@@ -1075,6 +1076,22 @@ fn aes_hardware() -> bool {
     { false }
 }
 
+pub fn encode_xudp_packet(payload: &[u8]) -> EncResult<Vec<u8>> {
+    if payload.len() > u16::MAX as usize { return Err(EncError::Record("XUDP packet exceeds 65535 bytes".into())); }
+    let mut packet = Vec::with_capacity(payload.len() + 2);
+    packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    packet.extend_from_slice(payload);
+    Ok(packet)
+}
+
+pub fn decode_xudp_packet(packet: &[u8]) -> EncResult<(Vec<u8>, usize)> {
+    if packet.len() < 2 { return Err(EncError::Record("XUDP packet is truncated".into())); }
+    let length = usize::from(u16::from_be_bytes([packet[0], packet[1]]));
+    let end = 2 + length;
+    if packet.len() < end { return Err(EncError::Record("XUDP payload is truncated".into())); }
+    Ok((packet[2..end].to_vec(), end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,5 +1133,24 @@ mod tests {
         assert_eq!(session.read_record(&mut left).await.unwrap(), encode_response());
         assert_eq!(session.read_record(&mut left).await.unwrap(), b"pong");
         assert_eq!(VlessRequest::decode(&server_task.await.unwrap()).unwrap().0.address, "1.2.3.4");
+    }
+
+    #[test]
+    fn socks_udp_round_trips_through_xudp() {
+        let socks = crate::socks5::encode_udp_packet("203.0.113.10", 53, b"query");
+        let (host, port, payload) = crate::socks5::decode_udp_packet(&socks).unwrap();
+        let xudp = encode_xudp_packet(&payload).unwrap();
+        let (decoded, consumed) = decode_xudp_packet(&xudp).unwrap();
+        let returned = crate::socks5::encode_udp_packet(&host, port, &decoded);
+        assert_eq!(consumed, xudp.len());
+        assert_eq!(returned, socks);
+    }
+
+    #[test]
+    fn xudp_uses_xray_length_prefix() {
+        let packet = encode_xudp_packet(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(packet, vec![0, 4, 1, 2, 3, 4]);
+        let (payload, consumed) = decode_xudp_packet(&packet).unwrap();
+        assert_eq!((payload, consumed), (vec![1, 2, 3, 4], 6));
     }
 }
