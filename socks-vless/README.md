@@ -1,79 +1,162 @@
 # socks-vless
 
-一个 Rust 实现的多入站/多出站网络工具。同一进程可以同时提供完整 SOCKS5 服务、SOCKS5 到 Xray VLESS Encryption 的转换，以及 VLESS ENC 服务入站。TCP 与 UDP 都可按路由选择 `direct` 或 VLESS ENC 出站；UDP 经过 VLESS ENC 时使用与 Xray 相同的 XUDP 长度包。所有参数放在一个 `config.yaml` 中。
+基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。
 
-TCP 拥塞控制、缓冲区和其它 socket 参数不由程序覆盖，统一交给操作系统或宿主机调优。程序只处理 `SIGINT` 与 `SIGTERM` 后的优雅退出。
+| 入站 \ 出站 | `direct` | `socks` | `vless-enc` |
+|---|---:|---:|---:|
+| SOCKS5 | ✅ | ✅ | ✅ |
+| VLESS ENC | ✅ | ✅ | ✅ |
 
-## 配置
+这六条路径都经过本机真实 TCP 与 UDP 回环测试。SOCKS5 支持无认证、用户名/密码认证、`CONNECT`、`UDP ASSOCIATE`；VLESS ENC 支持 Xray 的 ML-KEM-768 + X25519 握手、记录层加密与 XUDP。
 
-`config.example.yaml` 包含：
+## 一键部署
 
-- `inbounds`：多个 SOCKS5 入站和多个 VLESS ENC 入站。
-- `outbounds`：多个 `direct` 与 VLESS ENC 出站。
-- `routing`：按入站标签、域名后缀、IP 和端口选择出站；未命中时使用该入站的默认出站。
-- `dns`：DoH URL、引导地址、超时、重试和缓存。
+推荐系统：带 systemd 的 Linux `x86_64` 或 `aarch64`。需要 root、curl、tar、sha256sum、python3；从源码构建时还需 Rust 1.85 或更高版本。
 
 ```sh
-cargo build --release
-./target/release/socks-vless --config config.example.yaml --check
-./target/release/socks-vless --config /etc/socks-vless/config.yaml
+git clone https://github.com/Lanlan13-14/Proxym-Easy.git
+cd Proxym-Easy/socks-vless
+chmod +x deploy.sh
+sudo ./deploy.sh install
 ```
 
-未指定 `--config` 时，先查找当前目录的 `config.yaml`，再查找 `/etc/socks-vless/config.yaml`。
-
-SOCKS5 支持无认证、用户名/密码认证、`CONNECT` 和 `UDP ASSOCIATE`。`udp: true` 开启 UDP；入站收到的 UDP 按 routing 转发：
-
-- `direct`：解析目标地址后直接收发 UDP，并按来源地址把响应封回 SOCKS5 UDP 包。
-- `vless-enc`：建立 VLESS UDP 请求，数据体使用 Xray `LengthPacket`，即每个 UDP payload 前加 2 字节大端长度；同一记录可连续包含多个包。
-
-VLESS ENC 入站同样接受 TCP 与 UDP 命令。UDP 请求按同一 XUDP 格式解包后再交给所选的 `direct` 或下一级 `vless-enc` 出站。当前传输只实现 TCP，`network: ws` 会被配置校验拒绝。
-
-## ENC 入站与分享 URI
-
-密钥格式对齐 Xray `mlkem768x25519plus.<appearance>.<ticket-or-rtt>[.<padding>...].<key>`：
+`install` 自动选择 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl` Release，校验 `.sha256` 后安装二进制、示例配置、脚本及 systemd 服务。
 
 ```sh
-./target/release/socks-vless generate \
-  --auth mlkem768 --appearance xorpub --ticket 600s --rtt 0rtt \
-  --host 203.0.113.10 --port 443 --remark node
-```
-
-输出包含 `uuid`、服务端 `decryption`、客户端 `encryption` 和 `vless://` URI。可调值与 `script/vless_encryption.sh` 一致：`native`、`xorpub`、`random`，`x25519` 或 `mlkem768`，`0rtt` 或 `1rtt`，票据秒数，以及服务端/客户端 padding。
-
-`deploy.sh generate` 会调用同一命令，把 VLESS ENC 入站追加到配置，并打印 URI：
-
-```sh
-sudo ./deploy.sh generate --listen 0.0.0.0 --port 443 \
-  --appearance xorpub --auth mlkem768 --rtt 0rtt --ticket 600s \
-  --host 203.0.113.10 --remark node
-```
-
-不带参数运行 `./deploy.sh` 会进入交互菜单。
-
-## 安装与 systemd
-
-```sh
-sudo ./deploy.sh install          # 按本机架构下载 GitHub Release
-sudo ./deploy.sh build-install    # 安装当前目录的 release 构建
-sudo ./deploy.sh start
+sudo ./deploy.sh start      # systemctl enable --now socks-vless
 sudo ./deploy.sh status
-sudo ./deploy.sh logs
-sudo ./deploy.sh check
-sudo ./deploy.sh update
-sudo ./deploy.sh uninstall
+sudo ./deploy.sh logs       # journalctl -u socks-vless -f
+sudo ./deploy.sh check      # 校验配置，不启动服务
 ```
 
-服务文件是 `/etc/systemd/system/socks-vless.service`，默认配置是 `/etc/socks-vless/config.yaml`。卸载不删除配置。
+从源码安装：
 
-## 发布
+```sh
+cd Proxym-Easy/socks-vless
+cargo build --locked --release
+sudo ./deploy.sh build-install
+```
 
-推送 `socks-vless-v*` tag，且变更位于 `socks-vless/**` 时，GitHub Actions 构建：
+默认位置：
 
-- `x86_64-unknown-linux-musl`
-- `aarch64-unknown-linux-musl`
+- 程序：`/usr/local/bin/socks-vless`
+- 配置：`/etc/socks-vless/config.yaml`
+- 管理脚本：`/etc/socks-vless/deploy.sh`
+- 服务：`/etc/systemd/system/socks-vless.service`
 
-每个包包含静态二进制、`config.example.yaml`、`deploy.sh`、`README.md` 和 `.sha256` 校验文件。也可以手动运行 `socks-vless release` workflow。
+## ENC 入站生成与管理
 
-## 协议范围
+生成 VLESS ENC 入站、写入 YAML 并输出可复制 URI：
 
-VLESS Encryption 按 Xray-core 当前实现处理 ML-KEM-768 + X25519、`native`/`xorpub`/`random`、1-RTT 与 0-RTT 票据。记录层使用 BLAKE3 派生密钥后的 AES-256-GCM 或 ChaCha20-Poly1305，握手失败不会降级成明文。UDP 不使用独立传输，而是和 Xray 一样承载在 VLESS TCP 连接上，使用 `command = 2` 与 2 字节大端长度前缀的 XUDP payload。
+```sh
+sudo /etc/socks-vless/deploy.sh generate \
+  --listen 0.0.0.0 --port 443 --tag enc-main \
+  --appearance xorpub --auth mlkem768 --rtt 0rtt --ticket 600s \
+  --outbound direct --host 203.0.113.10 --remark "香港节点"
+```
+
+不带参数运行 `deploy.sh` 进入交互菜单。`--appearance` 可选 `native`、`xorpub`、`random`；`--auth` 可选 `mlkem768`、`x25519`；`--rtt` 可选 `0rtt`、`1rtt`；`--server-padding` 和 `--client-padding` 可指定两侧 padding。
+
+输出包含 UUID、服务端 `decryption`、客户端 `encryption` 和 `vless://` URI。配置默认只新增入站，默认出站由 `--outbound` 指定；实际使用时请把 `direct` 或上游地址改成自己的配置。
+
+管理命令：
+
+```sh
+sudo /etc/socks-vless/deploy.sh restart
+sudo /etc/socks-vless/deploy.sh update       # 拉取最新 Release 并重启
+sudo /etc/socks-vless/deploy.sh uninstall    # 删除二进制和服务，保留配置
+```
+
+## 配置参数
+
+先复制 `config.example.yaml`，再用 `socks-vless --config config.yaml --check` 校验。未指定 `-c/--config` 时，先找当前目录 `config.yaml`，再找 `/etc/socks-vless/config.yaml`。
+
+```yaml
+log:
+  level: info
+runtime:
+  worker_threads: null
+dns:
+  doh: https://dns.google/dns-query
+  bootstrap: ["8.8.8.8", "1.1.1.1"]
+  timeout_ms: 3000
+  retries: 2
+  cache_ttl_seconds: 300
+inbounds:
+  - protocol: socks
+    tag: socks-to-vless
+    listen: 127.0.0.1
+    port: 1080
+    authentication: { method: none }
+    udp: true
+    outbound: vless-out
+  - protocol: vless-enc
+    tag: enc-in
+    listen: 0.0.0.0
+    port: 443
+    uuid: YOUR_UUID
+    decryption: YOUR_DECRYPTION
+    network: tcp
+    outbound: socks-out
+outbounds:
+  - { protocol: direct, tag: direct }
+  - { protocol: socks, tag: socks-out, address: 127.0.0.1, port: 1080, udp: true }
+  - { protocol: vless-enc, tag: vless-out, address: example.com, port: 443,
+      uuid: YOUR_UUID, encryption: YOUR_ENCRYPTION, network: tcp }
+routing:
+  rules:
+    - { inbound: [socks-to-vless], domain: [direct.example], outbound: direct }
+```
+
+| 参数 | 含义 |
+|---|---|
+| `log.level` | 日志级别：`error`、`warn`、`info`、`debug`、`trace` |
+| `runtime.worker_threads` | Tokio 工作线程数；`null` 或省略时由运行时决定，不修改系统 TCP 参数 |
+| `dns.doh` | DoH HTTPS URL |
+| `dns.bootstrap` | 解析 DoH 域名的引导 IP 地址 |
+| `dns.timeout_ms` | DNS 单次查询超时，单位毫秒 |
+| `dns.retries` | DNS 查询尝试次数 |
+| `dns.cache_ttl_seconds` | 本进程 DNS 缓存有效期，单位秒 |
+| `inbounds[].protocol` | `socks` 或 `vless-enc` |
+| `inbounds[].tag` | 入站唯一标签，路由规则可引用 |
+| `inbounds[].listen` | 监听 IP |
+| `inbounds[].port` | 监听端口 |
+| `inbounds[].authentication` | SOCKS5 `method: none` 或 `method: password`，后者含 `username` 和 `password` |
+| `inbounds[].udp` | 是否接受 SOCKS5 `UDP ASSOCIATE` |
+| `inbounds[].uuid` | VLESS ENC 入站接受的 UUID |
+| `inbounds[].decryption` | VLESS ENC 服务端私钥串，与客户端 `encryption` 配对 |
+| `inbounds[].network` | 当前仅支持 `tcp` |
+| `inbounds[].outbound` | 此入站默认出站标签，形成一对一转发关系 |
+| `outbounds[].protocol` | `direct`、`socks` 或 `vless-enc` |
+| `outbounds[].tag` | 出站唯一标签 |
+| `outbounds[].address` / `port` | SOCKS5 或 VLESS ENC 上游地址和端口 |
+| `outbounds[].username` / `password` | 可选 SOCKS5 上游用户名/密码 |
+| `outbounds[].udp` | SOCKS5 出站是否允许 UDP，默认 `true` |
+| `outbounds[].uuid` / `encryption` | 上游 VLESS ENC UUID 和客户端公钥串 |
+| `routing.rules[].inbound` | 匹配的入站标签列表 |
+| `routing.rules[].domain` | 目标域名或其父域名后缀 |
+| `routing.rules[].ip` | 目标 IP，须与已解析的地址完全相同 |
+| `routing.rules[].port` | 目标端口列表 |
+| `routing.rules[].outbound` | 匹配后使用的出站标签 |
+
+路由规则按声明顺序匹配，所有非空条件必须同时满足；未命中规则时使用该入站的 `outbound`。**不要用路由规则表达“一个入站多个并行协议转换”**：一个连接只会选择一个出站。
+
+## TCP / UDP 与协议范围
+
+- TCP 双向转发采用异步非阻塞 I/O，不覆盖系统拥塞控制、缓冲区或其他 socket 调优。
+- SOCKS5 UDP 的地址、来源映射与回程包按目标维护。
+- VLESS ENC UDP 使用 `command = 2` 和 Xray 相同的 XUDP `LengthPacket`：每个 payload 前有 2 字节大端长度，仍承载于 VLESS TCP 连接。
+- VLESS ENC 握手实现 `native`、`xorpub`、`random`、1-RTT 与 0-RTT 票据；记录层使用 BLAKE3 派生密钥和 AES-256-GCM / ChaCha20-Poly1305。
+- 握手失败不降级明文。当前仅支持 `network: tcp`，未实现 `ws`、TLS、Vision flow、Mux 和标准 VLESS `none`。
+
+## 开发与发布
+
+```sh
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo run --locked --bin socks-vless -- --config config.example.yaml --check
+```
+
+集成测试 `tests/matrix.rs` 会启动本地 TCP/UDP 目标与上游节点，逐条验证六种转换。
+
+推送 `socks-vless-v*` tag，且 `socks-vless/**` 或对应工作流发生变化时，GitHub Actions 构建两个 Linux musl 静态二进制，并发布 `.tar.gz`、`.sha256`、配置样例、部署脚本和 README。

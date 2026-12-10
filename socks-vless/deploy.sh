@@ -89,7 +89,7 @@ cmd_generate() {
     material=$(generate_material "$auth" "$appearance" "$ticket" "$rtt" "$server_padding" "$client_padding")
     uuid=$(printf '%s\n' "$material" | awk -F= '/^uuid=/{print substr($0,6)}')
     decryption=$(printf '%s\n' "$material" | awk -F= '/^decryption=/{print substr($0,12)}')
-    encryption=$(printf '%s\n' "$material" | awk -F= '/^encryption=/{print substr($0,11)}')
+    encryption=$(printf '%s\n' "$material" | awk -F= '/^encryption=/{print substr($0,12)}')
     [ -n "$uuid" ] && [ -n "$decryption" ] && [ -n "$encryption" ] || die "key generation returned incomplete material"
     write_inbound "$tag" "$listen" "$port" "$uuid" "$decryption" "$outbound"
     printf 'server decryption: %s\nclient encryption: %s\n' "$decryption" "$encryption"
@@ -155,7 +155,10 @@ cmd_build_install() {
     systemctl daemon-reload
 }
 
-service_action() { need_root; systemctl "$1" "$SERVICE"; }
+service_action() {
+    need_root
+    if [ "$1" = start ]; then systemctl enable --now "$SERVICE"; else systemctl "$1" "$SERVICE"; fi
+}
 cmd_status() { systemctl status "$SERVICE" --no-pager; }
 cmd_logs() { journalctl -u "$SERVICE" -f; }
 cmd_check() { "$BIN" --config "$CONFIG" --check; }
@@ -214,6 +217,7 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        generate) break ;;
         --listen) LISTEN=$2; shift 2 ;; --port) PORT=$2; shift 2 ;; --tag) TAG=$2; shift 2 ;;
         --appearance) APPEARANCE=$2; shift 2 ;; --auth) AUTH=$2; shift 2 ;; --rtt) RTT=$2; shift 2 ;;
         --ticket) TICKET=$2; shift 2 ;; --server-padding) SERVER_PADDING=$2; shift 2 ;;
@@ -226,6 +230,18 @@ done
 
 command=${1:-interactive}
 shift || true
+if [ "$command" = generate ]; then
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --listen) LISTEN=$2; shift 2 ;; --port) PORT=$2; shift 2 ;; --tag) TAG=$2; shift 2 ;;
+            --appearance) APPEARANCE=$2; shift 2 ;; --auth) AUTH=$2; shift 2 ;; --rtt) RTT=$2; shift 2 ;;
+            --ticket) TICKET=$2; shift 2 ;; --server-padding) SERVER_PADDING=$2; shift 2 ;;
+            --client-padding) CLIENT_PADDING=$2; shift 2 ;; --outbound) OUTBOUND=$2; shift 2 ;;
+            --host) HOST=$2; shift 2 ;; --remark) REMARK=$2; shift 2 ;; --config) CONFIG=$2; shift 2 ;;
+            *) die "unknown generate option: $1" ;;
+        esac
+    done
+fi
 case "$command" in
     install) cmd_install ;; build-install) cmd_build_install ;; generate) cmd_generate ;;
     start|stop|restart) service_action "$command" ;; status) cmd_status ;; logs) cmd_logs ;;

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::Aes256;
 use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce};
-use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chacha20poly1305::ChaCha20Poly1305;
 use cipher::{KeyIvInit, StreamCipher};
 use fips203::ml_kem_768::{self, CipherText, DecapsKey, EncapsKey, KG};
@@ -100,7 +100,11 @@ pub fn parse_encryption(raw: &str, outbound: bool) -> EncResult<EncryptionSpec> 
         "native" => Appearance::Native,
         "xorpub" => Appearance::XorPub,
         "random" => Appearance::Random,
-        other => return Err(EncError::Parameter(format!("unsupported appearance: {other}"))),
+        other => {
+            return Err(EncError::Parameter(format!(
+                "unsupported appearance: {other}"
+            )))
+        }
     };
     let (seconds_from, seconds_to, rtt) = if outbound {
         match parts[2] {
@@ -115,9 +119,11 @@ pub fn parse_encryption(raw: &str, outbound: bool) -> EncResult<EncryptionSpec> 
             .next()
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(|| EncError::Parameter(format!("invalid ticket seconds: {}", parts[2])))?;
-        let to = split.next().map(|v| v.parse::<u64>()).transpose().map_err(|_| {
-            EncError::Parameter(format!("invalid ticket seconds: {}", parts[2]))
-        })?;
+        let to = split
+            .next()
+            .map(|v| v.parse::<u64>())
+            .transpose()
+            .map_err(|_| EncError::Parameter(format!("invalid ticket seconds: {}", parts[2])))?;
         (from, to.unwrap_or(0), RttMode::One)
     };
     let expected_key_len = if outbound { MLKEM_EK_LEN } else { 64 };
@@ -129,9 +135,9 @@ pub fn parse_encryption(raw: &str, outbound: bool) -> EncResult<EncryptionSpec> 
         }
         let mut keys = Vec::new();
         for key in &parts[3 + index..] {
-            let decoded = URL_SAFE_NO_PAD.decode(key).map_err(|_| {
-                EncError::Parameter("invalid base64url key segment".into())
-            })?;
+            let decoded = URL_SAFE_NO_PAD
+                .decode(key)
+                .map_err(|_| EncError::Parameter("invalid base64url key segment".into()))?;
             if decoded.len() != X25519_LEN && decoded.len() != expected_key_len {
                 return Err(EncError::Parameter(format!(
                     "key segment has {} bytes, expected 32 or {expected_key_len}",
@@ -172,7 +178,9 @@ fn parse_padding(raw: &str) -> EncResult<Vec<[u32; 3]>> {
     for (index, block) in raw.split('.').enumerate() {
         let values: Vec<&str> = block.split('-').collect();
         if values.len() != 3 || values.iter().any(|v| v.is_empty()) {
-            return Err(EncError::Parameter(format!("invalid padding block: {block}")));
+            return Err(EncError::Parameter(format!(
+                "invalid padding block: {block}"
+            )));
         }
         let parsed = values
             .iter()
@@ -191,7 +199,9 @@ fn parse_padding(raw: &str) -> EncResult<Vec<[u32; 3]>> {
         blocks.push(item);
     }
     if max_len > 18 + 65_535 {
-        return Err(EncError::Parameter("total padding exceeds 65553 bytes".into()));
+        return Err(EncError::Parameter(
+            "total padding exceeds 65553 bytes".into(),
+        ));
     }
     Ok(blocks)
 }
@@ -227,6 +237,7 @@ fn blake3_derive_key(context: &[u8], key_material: &[u8]) -> [u8; 32] {
     output
 }
 
+#[allow(clippy::large_enum_variant)]
 enum AeadKind {
     Aes(Aes256Gcm),
     ChaCha(ChaCha20Poly1305),
@@ -245,7 +256,10 @@ impl AeadState {
         } else {
             AeadKind::ChaCha(ChaCha20Poly1305::new_from_slice(&key).expect("32-byte ChaCha key"))
         };
-        Self { kind, nonce: [0; 12] }
+        Self {
+            kind,
+            nonce: [0; 12],
+        }
     }
 
     fn seal(&mut self, plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
@@ -348,7 +362,9 @@ struct XorState {
 
 impl XorState {
     fn apply_outbound(&mut self, buffer: &mut [u8]) {
-        let Some(cipher) = self.outbound.as_mut() else { return };
+        let Some(cipher) = self.outbound.as_mut() else {
+            return;
+        };
         let mut rest = buffer;
         loop {
             if rest.len() <= self.out_skip {
@@ -373,7 +389,9 @@ impl XorState {
     }
 
     fn apply_inbound(&mut self, buffer: &mut [u8]) {
-        let Some(cipher) = self.inbound.as_mut() else { return };
+        let Some(cipher) = self.inbound.as_mut() else {
+            return;
+        };
         let mut rest = buffer;
         loop {
             if rest.len() <= self.in_skip {
@@ -424,7 +442,9 @@ struct ClientTicket {
 impl ClientInstance {
     pub fn new(spec: &EncryptionSpec) -> EncResult<Self> {
         if spec.keys.is_empty() {
-            return Err(EncError::Parameter("client encryption has no public key".into()));
+            return Err(EncError::Parameter(
+                "client encryption has no public key".into(),
+            ));
         }
         let mut keys = Vec::new();
         let mut hashes = Vec::new();
@@ -440,7 +460,9 @@ impl ClientInstance {
                     keys.push(NfsClientKey::MlKem(key.clone()));
                 }
                 other => {
-                    return Err(EncError::Parameter(format!("unexpected client key length {other}")))
+                    return Err(EncError::Parameter(format!(
+                        "unexpected client key length {other}"
+                    )))
                 }
             }
             hashes.push(blake3::hash(key).into());
@@ -452,7 +474,11 @@ impl ClientInstance {
             hashes,
             relays_length,
             xor_mode: spec.appearance.xor_mode(),
-            seconds: if spec.rtt == RttMode::Zero { spec.seconds_from as u32 } else { 0 },
+            seconds: if spec.rtt == RttMode::Zero {
+                spec.seconds_from as u32
+            } else {
+                0
+            },
             padding: spec.padding.clone(),
             ticket: Mutex::new(None),
         })
@@ -487,13 +513,20 @@ impl ClientInstance {
                     32
                 }
                 NfsClientKey::MlKem(public) => {
-                    let encapsulation = EncapsKey::try_from_bytes(public.as_slice().try_into().map_err(|_| {
-                        EncError::Handshake("ML-KEM encapsulation key has the wrong length".into())
-                    })?)
-                    .map_err(|e| EncError::Handshake(format!("invalid ML-KEM public key: {e}")))?;
+                    let encapsulation =
+                        EncapsKey::try_from_bytes(public.as_slice().try_into().map_err(|_| {
+                            EncError::Handshake(
+                                "ML-KEM encapsulation key has the wrong length".into(),
+                            )
+                        })?)
+                        .map_err(|e| {
+                            EncError::Handshake(format!("invalid ML-KEM public key: {e}"))
+                        })?;
                     let (shared, ciphertext) = encapsulation
                         .try_encaps_with_rng(&mut rand::thread_rng())
-                        .map_err(|e| EncError::Handshake(format!("ML-KEM encapsulation failed: {e}")))?;
+                        .map_err(|e| {
+                            EncError::Handshake(format!("ML-KEM encapsulation failed: {e}"))
+                        })?;
                     hello[relay_offset..relay_offset + MLKEM_CT_LEN]
                         .copy_from_slice(&ciphertext.into_bytes());
                     nfs_key = shared.into_bytes().to_vec();
@@ -513,7 +546,9 @@ impl ClientInstance {
             let mut next = new_ctr(&nfs_key, &iv);
             hello[relay_offset + relay_len..relay_offset + relay_len + 32]
                 .copy_from_slice(&self.hashes[index + 1]);
-            next.apply_keystream(&mut hello[relay_offset + relay_len..relay_offset + relay_len + 32]);
+            next.apply_keystream(
+                &mut hello[relay_offset + relay_len..relay_offset + relay_len + 32],
+            );
             last_ctr = Some(next);
             relay_offset += relay_len + 32;
         }
@@ -521,7 +556,8 @@ impl ClientInstance {
         let mut nfs_aead = AeadState::new(&iv, &nfs_key, use_aes);
         if self.seconds > 0 {
             let reusable = self.ticket.lock().unwrap().as_ref().and_then(|ticket| {
-                (Instant::now() < ticket.expires).then(|| (ticket.pfs_key.clone(), ticket.ticket.clone()))
+                (Instant::now() < ticket.expires)
+                    .then(|| (ticket.pfs_key.clone(), ticket.ticket.clone()))
             });
             if let Some((pfs_key, ticket)) = reusable {
                 let united = [pfs_key, nfs_key.clone()].concat();
@@ -531,7 +567,13 @@ impl ClientInstance {
                 hello[iv_and_relays + 18..iv_and_relays + 50].copy_from_slice(&sealed_ticket);
                 let prefix = hello[..iv_and_relays + 50].to_vec();
                 let context = &prefix[iv_and_relays + 18..iv_and_relays + 50];
-                let session = Session::new(united, context, use_aes, self.xor_mode == 2, Some((iv, prefix.len())));
+                let session = Session::new(
+                    united,
+                    context,
+                    use_aes,
+                    self.xor_mode == 2,
+                    Some((iv, prefix.len())),
+                );
                 socket.write_all(&prefix).await?;
                 return Ok(session);
             }
@@ -548,7 +590,8 @@ impl ClientInstance {
         let sealed_public = nfs_aead.seal(&pfs_public, &[]);
         hello[iv_and_relays + 18..iv_and_relays + pfs_exchange_len].copy_from_slice(&sealed_public);
         let padding_start = iv_and_relays + pfs_exchange_len;
-        let padding_length_field = nfs_aead.seal(&encode_length(padding_total.saturating_sub(18)), &[]);
+        let padding_length_field =
+            nfs_aead.seal(&encode_length(padding_total.saturating_sub(18)), &[]);
         hello[padding_start..padding_start + 18].copy_from_slice(&padding_length_field);
         let filler_end = padding_start + padding_total - 16;
         let sealed_padding = nfs_aead.seal(&hello[padding_start + 18..filler_end], &[]);
@@ -557,7 +600,10 @@ impl ClientInstance {
         let mut first = padding_lengths.first().copied().unwrap_or(0);
         first += iv_and_relays + pfs_exchange_len;
         let mut sent = 0usize;
-        for (index, length) in std::iter::once(first).chain(padding_lengths.into_iter().skip(1)).enumerate() {
+        for (index, length) in std::iter::once(first)
+            .chain(padding_lengths.into_iter().skip(1))
+            .enumerate()
+        {
             if length > 0 {
                 socket.write_all(&hello[sent..sent + length]).await?;
                 sent += length;
@@ -573,24 +619,25 @@ impl ClientInstance {
         // The server seals this reply with MaxNonce, so replay that nonce.
         reply_aead.nonce = [255; 12];
         let peer_public = reply_aead.open(&encrypted_peer, &[])?;
-        let ciphertext = CipherText::try_from_bytes(
-            peer_public[..MLKEM_CT_LEN].try_into().unwrap(),
-        )
-        .map_err(|e| EncError::Handshake(format!("invalid ML-KEM ciphertext: {e}")))?;
+        let ciphertext =
+            CipherText::try_from_bytes(peer_public[..MLKEM_CT_LEN].try_into().unwrap())
+                .map_err(|e| EncError::Handshake(format!("invalid ML-KEM ciphertext: {e}")))?;
         let mlkem_shared = decapsulation
             .1
             .try_decaps(&ciphertext)
             .map_err(|e| EncError::Handshake(format!("ML-KEM decapsulation failed: {e}")))?
             .into_bytes();
         let peer_x = PublicKey::from(
-            <[u8; 32]>::try_from(&peer_public[MLKEM_CT_LEN..MLKEM_CT_LEN + 32])
-                .map_err(|_| EncError::Handshake("server X25519 key has the wrong length".into()))?,
+            <[u8; 32]>::try_from(&peer_public[MLKEM_CT_LEN..MLKEM_CT_LEN + 32]).map_err(|_| {
+                EncError::Handshake("server X25519 key has the wrong length".into())
+            })?,
         );
         let x_shared = x25519.diffie_hellman(&peer_x);
         let mut pfs_key = mlkem_shared.to_vec();
         pfs_key.extend_from_slice(x_shared.as_bytes());
         let united = [pfs_key.clone(), nfs_key].concat();
-        let mut peer_aead = AeadState::new(&peer_public[..MLKEM_CT_LEN + X25519_LEN], &united, use_aes);
+        let mut peer_aead =
+            AeadState::new(&peer_public[..MLKEM_CT_LEN + X25519_LEN], &united, use_aes);
 
         let mut encrypted_ticket = [0u8; 32];
         socket.read_exact(&mut encrypted_ticket).await?;
@@ -612,7 +659,11 @@ impl ClientInstance {
         peer_aead.open(&padding, &[])?;
 
         let mut session = Session::new(united.clone(), &pfs_public, use_aes, false, None);
-        session.peer = Some(AeadState::new(&peer_public[..MLKEM_CT_LEN + X25519_LEN], &united, use_aes));
+        session.peer = Some(AeadState::new(
+            &peer_public[..MLKEM_CT_LEN + X25519_LEN],
+            &united,
+            use_aes,
+        ));
         // The ticket and padding length consumed two peer nonces above.
         if let Some(peer) = session.peer.as_mut() {
             peer.nonce = peer_aead.nonce;
@@ -651,7 +702,8 @@ pub struct ServerInstance {
 enum ServerKey {
     X25519([u8; 32]),
     MlKem(Vec<u8>),
-}struct StoredTicket {
+}
+struct StoredTicket {
     ticket: [u8; 16],
     expires_minute: i64,
     session: ServerSession,
@@ -660,7 +712,9 @@ enum ServerKey {
 impl ServerInstance {
     pub fn new(spec: &EncryptionSpec) -> EncResult<Self> {
         if spec.keys.is_empty() {
-            return Err(EncError::Parameter("server decryption has no private key".into()));
+            return Err(EncError::Parameter(
+                "server decryption has no private key".into(),
+            ));
         }
         let mut keys = Vec::new();
         let mut public_keys = Vec::new();
@@ -670,7 +724,9 @@ impl ServerInstance {
             match raw.len() {
                 X25519_LEN => {
                     let raw_secret = <[u8; 32]>::try_from(raw.as_slice()).unwrap();
-                    let public = PublicKey::from(&StaticSecret::from(raw_secret)).as_bytes().to_vec();
+                    let public = PublicKey::from(&StaticSecret::from(raw_secret))
+                        .as_bytes()
+                        .to_vec();
                     relays_length += 64;
                     hashes.push(blake3::hash(&public).into());
                     public_keys.push(public);
@@ -688,7 +744,9 @@ impl ServerInstance {
                     keys.push(ServerKey::MlKem(decapsulation.into_bytes().to_vec()));
                 }
                 other => {
-                    return Err(EncError::Parameter(format!("unexpected server key length {other}")))
+                    return Err(EncError::Parameter(format!(
+                        "unexpected server key length {other}"
+                    )))
                 }
             }
         }
@@ -733,27 +791,45 @@ impl ServerInstance {
                     let raw = <[u8; 32]>::try_from(&relays[..32])
                         .map_err(|_| EncError::Handshake("truncated X25519 relay".into()))?;
                     if raw[31] > 127 {
-                        return Err(EncError::Handshake("peer X25519 public key has its high bit set".into()));
+                        return Err(EncError::Handshake(
+                            "peer X25519 public key has its high bit set".into(),
+                        ));
                     }
                     let secret = StaticSecret::from(*secret);
-                    nfs_key = secret.diffie_hellman(&PublicKey::from(raw)).as_bytes().to_vec();
+                    nfs_key = secret
+                        .diffie_hellman(&PublicKey::from(raw))
+                        .as_bytes()
+                        .to_vec();
                 }
                 ServerKey::MlKem(secret) => {
                     let secret = DecapsKey::try_from_bytes(secret.as_slice().try_into().unwrap())
-                        .map_err(|error| EncError::Handshake(format!("invalid stored ML-KEM key: {error}")))?;
-                    let ciphertext = CipherText::try_from_bytes(relays[..MLKEM_CT_LEN].try_into().unwrap())
-                        .map_err(|error| EncError::Handshake(format!("invalid ML-KEM relay: {error}")))?;
-                    nfs_key = secret.try_decaps(&ciphertext)
-                        .map_err(|error| EncError::Handshake(format!("ML-KEM decapsulation failed: {error}")))?
-                        .into_bytes().to_vec();
+                        .map_err(|error| {
+                        EncError::Handshake(format!("invalid stored ML-KEM key: {error}"))
+                    })?;
+                    let ciphertext =
+                        CipherText::try_from_bytes(relays[..MLKEM_CT_LEN].try_into().unwrap())
+                            .map_err(|error| {
+                                EncError::Handshake(format!("invalid ML-KEM relay: {error}"))
+                            })?;
+                    nfs_key = secret
+                        .try_decaps(&ciphertext)
+                        .map_err(|error| {
+                            EncError::Handshake(format!("ML-KEM decapsulation failed: {error}"))
+                        })?
+                        .into_bytes()
+                        .to_vec();
                 }
             }
-            if index + 1 == self.keys.len() { break; }
+            if index + 1 == self.keys.len() {
+                break;
+            }
             relays = relays[relay_len..].to_vec();
             let mut ctr = new_ctr(&nfs_key, &iv);
             ctr.apply_keystream(&mut relays[..32]);
             if relays[..32] != self.hashes[index + 1] {
-                return Err(EncError::Handshake("relay authentication hash mismatch".into()));
+                return Err(EncError::Handshake(
+                    "relay authentication hash mismatch".into(),
+                ));
             }
             last_ctr = Some(ctr);
             relays = relays[32..].to_vec();
@@ -772,7 +848,9 @@ impl ServerInstance {
         let use_aes = matches!(nfs_aead.kind, AeadKind::Aes(_));
         let length = decode_length(&length_plain);
         if length == 32 {
-            return self.accept_zero_rtt(socket, &iv, &nfs_key, &mut nfs_aead, use_aes).await;
+            return self
+                .accept_zero_rtt(socket, &iv, &nfs_key, &mut nfs_aead, use_aes)
+                .await;
         }
         if length < MLKEM_EK_LEN + X25519_LEN + 16 {
             return Err(EncError::Handshake("PFS public key is too short".into()));
@@ -780,12 +858,20 @@ impl ServerInstance {
         let mut encrypted_public = vec![0u8; length];
         socket.read_exact(&mut encrypted_public).await?;
         let client_public = nfs_aead.open(&encrypted_public, &[])?;
-        let encapsulation = EncapsKey::try_from_bytes(client_public[..MLKEM_EK_LEN].try_into().unwrap())
-            .map_err(|error| EncError::Handshake(format!("invalid client ML-KEM key: {error}")))?;
-        let (mlkem_shared, ciphertext) = encapsulation.try_encaps_with_rng(&mut rand::thread_rng())
-            .map_err(|error| EncError::Handshake(format!("ML-KEM encapsulation failed: {error}")))?;
-        let peer_x = PublicKey::from(<[u8; 32]>::try_from(&client_public[MLKEM_EK_LEN..MLKEM_EK_LEN + 32])
-            .map_err(|_| EncError::Handshake("client X25519 key has the wrong length".into()))?);
+        let encapsulation = EncapsKey::try_from_bytes(
+            client_public[..MLKEM_EK_LEN].try_into().unwrap(),
+        )
+        .map_err(|error| EncError::Handshake(format!("invalid client ML-KEM key: {error}")))?;
+        let (mlkem_shared, ciphertext) = encapsulation
+            .try_encaps_with_rng(&mut rand::thread_rng())
+            .map_err(|error| {
+                EncError::Handshake(format!("ML-KEM encapsulation failed: {error}"))
+            })?;
+        let peer_x = PublicKey::from(
+            <[u8; 32]>::try_from(&client_public[MLKEM_EK_LEN..MLKEM_EK_LEN + 32]).map_err(
+                |_| EncError::Handshake("client X25519 key has the wrong length".into()),
+            )?,
+        );
         let x_secret = EphemeralSecret::random_from_rng(rand::thread_rng());
         let x_public = PublicKey::from(&x_secret);
         let x_shared = x_secret.diffie_hellman(&peer_x);
@@ -808,7 +894,10 @@ impl ServerInstance {
             self.tickets.write().unwrap().push(StoredTicket {
                 ticket,
                 expires_minute: minute,
-                session: ServerSession { pfs_key, nfs_keys: Mutex::new(Vec::new()) },
+                session: ServerSession {
+                    pfs_key,
+                    nfs_keys: Mutex::new(Vec::new()),
+                },
             });
         }
 
@@ -822,19 +911,26 @@ impl ServerInstance {
         let mut local_aead = AeadState::new(&pfs_public, &united, use_aes);
         hello[exchange_len..exchange_len + 32].copy_from_slice(&local_aead.seal(&ticket, &[]));
         let padding_start = exchange_len + 32;
-        hello[padding_start..padding_start + 18].copy_from_slice(&local_aead.seal(&encode_length(padding_total.saturating_sub(18)), &[]));
+        hello[padding_start..padding_start + 18].copy_from_slice(
+            &local_aead.seal(&encode_length(padding_total.saturating_sub(18)), &[]),
+        );
         let filler_end = padding_start + padding_total - 16;
         let sealed_padding = local_aead.seal(&hello[padding_start + 18..filler_end], &[]);
         hello[padding_start + 18..].copy_from_slice(&sealed_padding);
 
         let mut sent = 0usize;
         let first = exchange_len + 32 + padding_lengths.first().copied().unwrap_or(0);
-        for (index, piece) in std::iter::once(first).chain(padding_lengths.into_iter().skip(1)).enumerate() {
+        for (index, piece) in std::iter::once(first)
+            .chain(padding_lengths.into_iter().skip(1))
+            .enumerate()
+        {
             if piece > 0 {
                 socket.write_all(&hello[sent..sent + piece]).await?;
                 sent += piece;
             }
-            if let Some(gap) = padding_gaps.get(index) { tokio::time::sleep(*gap).await; }
+            if let Some(gap) = padding_gaps.get(index) {
+                tokio::time::sleep(*gap).await;
+            }
         }
         let mut client_padding_length = [0u8; 18];
         socket.read_exact(&mut client_padding_length).await?;
@@ -845,25 +941,43 @@ impl ServerInstance {
 
         let mut session = Session::new(united.clone(), &pfs_public, use_aes, false, None);
         session.local = local_aead;
-        session.peer = Some(AeadState::new(&client_public[..MLKEM_EK_LEN + X25519_LEN], &united, use_aes));
+        session.peer = Some(AeadState::new(
+            &client_public[..MLKEM_EK_LEN + X25519_LEN],
+            &united,
+            use_aes,
+        ));
         if self.xor_mode == 2 {
             session.xor = Some(XorState {
-                outbound: Some(new_ctr(&united, &ticket)), inbound: Some(new_ctr(&united, &iv)),
-                out_skip: 0, in_skip: 0, out_header: Vec::with_capacity(5), in_header: Vec::with_capacity(5),
+                outbound: Some(new_ctr(&united, &ticket)),
+                inbound: Some(new_ctr(&united, &iv)),
+                out_skip: 0,
+                in_skip: 0,
+                out_header: Vec::with_capacity(5),
+                in_header: Vec::with_capacity(5),
             });
         }
         Ok(session)
     }
 
-    async fn accept_zero_rtt<S>(&self, socket: &mut S, iv: &[u8], nfs_key: &[u8], nfs_aead: &mut AeadState, use_aes: bool) -> EncResult<Session>
+    async fn accept_zero_rtt<S>(
+        &self,
+        socket: &mut S,
+        iv: &[u8],
+        nfs_key: &[u8],
+        nfs_aead: &mut AeadState,
+        use_aes: bool,
+    ) -> EncResult<Session>
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin,
     {
-        if self.seconds_from == 0 && self.seconds_to == 0 { return Err(EncError::Handshake("0-RTT is disabled".into())); }
+        if self.seconds_from == 0 && self.seconds_to == 0 {
+            return Err(EncError::Handshake("0-RTT is disabled".into()));
+        }
         let mut encrypted_ticket = [0u8; 32];
         socket.read_exact(&mut encrypted_ticket).await?;
         let ticket = nfs_aead.open(&encrypted_ticket, &[])?;
-        let ticket_id = <[u8; 16]>::try_from(ticket.as_slice()).map_err(|_| EncError::Handshake("ticket has the wrong length".into()))?;
+        let ticket_id = <[u8; 16]>::try_from(ticket.as_slice())
+            .map_err(|_| EncError::Handshake("ticket has the wrong length".into()))?;
         let ticket_state = {
             let mut store = self.tickets.write().unwrap();
             let now = now_unix() / 60;
@@ -873,13 +987,25 @@ impl ServerInstance {
                 let found = &store[position];
                 let mut seen = found.session.nfs_keys.lock().unwrap();
                 let fingerprint: [u8; 32] = blake3::hash(nfs_key).into();
-                if seen.contains(&fingerprint) { Some(Err(())) } else { seen.push(fingerprint); Some(Ok(found.session.pfs_key.clone())) }
-            } else { None }
+                if seen.contains(&fingerprint) {
+                    Some(Err(()))
+                } else {
+                    seen.push(fingerprint);
+                    Some(Ok(found.session.pfs_key.clone()))
+                }
+            } else {
+                None
+            }
         };
         let pfs_key = match ticket_state {
             None => {
                 let mut noise = vec![0u8; rand::thread_rng().gen_range(1279..=2279)];
-                loop { rand::thread_rng().fill_bytes(&mut noise); if decode_header(&noise).is_err() { break; } }
+                loop {
+                    rand::thread_rng().fill_bytes(&mut noise);
+                    if decode_header(&noise).is_err() {
+                        break;
+                    }
+                }
                 socket.write_all(&noise).await?;
                 return Err(EncError::Handshake("expired 0-RTT ticket".into()));
             }
@@ -889,7 +1015,13 @@ impl ServerInstance {
         let united = [pfs_key, nfs_key.to_vec()].concat();
         let mut prefix = vec![0u8; 16];
         rand::thread_rng().fill_bytes(&mut prefix);
-        let mut session = Session::new(united.clone(), &prefix, use_aes, false, Some((iv.to_vec(), 16)));
+        let mut session = Session::new(
+            united.clone(),
+            &prefix,
+            use_aes,
+            false,
+            Some((iv.to_vec(), 16)),
+        );
         session.peer = Some(AeadState::new(&encrypted_ticket, &united, use_aes));
         socket.write_all(&prefix).await?;
         Ok(session)
@@ -906,33 +1038,58 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(united: Vec<u8>, context: &[u8], use_aes: bool, random_xor: bool, pending: Option<(Vec<u8>, usize)>) -> Self {
+    fn new(
+        united: Vec<u8>,
+        context: &[u8],
+        use_aes: bool,
+        random_xor: bool,
+        pending: Option<(Vec<u8>, usize)>,
+    ) -> Self {
         let xor = pending.map(|(iv, skip)| XorState {
-            outbound: random_xor.then(|| new_ctr(&united, &iv)), inbound: None, out_skip: skip, in_skip: 0,
-            out_header: Vec::with_capacity(5), in_header: Vec::with_capacity(5),
+            outbound: random_xor.then(|| new_ctr(&united, &iv)),
+            inbound: None,
+            out_skip: skip,
+            in_skip: 0,
+            out_header: Vec::with_capacity(5),
+            in_header: Vec::with_capacity(5),
         });
-        Self { local: AeadState::new(context, &united, use_aes), united, peer: None, use_aes, xor, pending: Vec::new() }
+        Self {
+            local: AeadState::new(context, &united, use_aes),
+            united,
+            peer: None,
+            use_aes,
+            xor,
+            pending: Vec::new(),
+        }
     }
 
     pub async fn write_record<S>(&mut self, socket: &mut S, plaintext: &[u8]) -> EncResult<()>
-    where S: AsyncWriteExt + Unpin,
+    where
+        S: AsyncWriteExt + Unpin,
     {
-        if plaintext.is_empty() { return Ok(()); }
+        if plaintext.is_empty() {
+            return Ok(());
+        }
         for chunk in plaintext.chunks(MAX_PLAINTEXT) {
             let mut record = encode_header(chunk.len() + 16).to_vec();
             let mut body = chunk.to_vec();
             self.local.seal_in_place(&mut body, &record);
             record.extend_from_slice(&body);
-            if let Some(xor) = self.xor.as_mut() { xor.apply_outbound(&mut record); }
+            if let Some(xor) = self.xor.as_mut() {
+                xor.apply_outbound(&mut record);
+            }
             socket.write_all(&record).await?;
         }
         Ok(())
     }
 
     pub async fn read_some<S>(&mut self, socket: &mut S, output: &mut [u8]) -> EncResult<usize>
-    where S: AsyncReadExt + Unpin,
+    where
+        S: AsyncReadExt + Unpin,
     {
-        if self.pending.is_empty() { self.pending = self.read_record(socket).await?; }
+        if self.pending.is_empty() {
+            self.pending = self.read_record(socket).await?;
+        }
         let size = self.pending.len().min(output.len());
         output[..size].copy_from_slice(&self.pending[..size]);
         self.pending.drain(..size);
@@ -940,82 +1097,150 @@ impl Session {
     }
 
     pub async fn read_record<S>(&mut self, socket: &mut S) -> EncResult<Vec<u8>>
-    where S: AsyncReadExt + Unpin,
+    where
+        S: AsyncReadExt + Unpin,
     {
         if self.peer.is_none() {
             let mut server_random = [0u8; 16];
             self.read_raw(socket, &mut server_random).await?;
             self.peer = Some(AeadState::new(&server_random, &self.united, self.use_aes));
-            if let Some(xor) = self.xor.as_mut() { xor.inbound = Some(new_ctr(&self.united, &server_random)); }
+            if let Some(xor) = self.xor.as_mut() {
+                xor.inbound = Some(new_ctr(&self.united, &server_random));
+            }
         }
         let mut header = [0u8; 5];
         self.read_raw(socket, &mut header).await?;
         let length = decode_header(&header)?;
         let mut body = vec![0u8; length];
         self.read_raw(socket, &mut body).await?;
-        self.peer.as_mut().expect("peer AEAD initialized").open(&body, &header)
+        self.peer
+            .as_mut()
+            .expect("peer AEAD initialized")
+            .open(&body, &header)
     }
 
     async fn read_raw<S>(&mut self, socket: &mut S, buffer: &mut [u8]) -> EncResult<()>
-    where S: AsyncReadExt + Unpin,
+    where
+        S: AsyncReadExt + Unpin,
     {
         socket.read_exact(buffer).await?;
-        if let Some(xor) = self.xor.as_mut() { xor.apply_inbound(buffer); }
+        if let Some(xor) = self.xor.as_mut() {
+            xor.apply_inbound(buffer);
+        }
         Ok(())
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VlessRequest { pub uuid: [u8; 16], pub command: u8, pub address: String, pub port: u16 }
+pub struct VlessRequest {
+    pub uuid: [u8; 16],
+    pub command: u8,
+    pub address: String,
+    pub port: u16,
+}
 pub const COMMAND_TCP: u8 = 1;
 pub const COMMAND_UDP: u8 = 2;
 
 impl VlessRequest {
-    pub fn tcp(uuid: [u8; 16], address: &str, port: u16) -> Self { Self::new(uuid, COMMAND_TCP, address, port) }
-    pub fn udp(uuid: [u8; 16], address: &str, port: u16) -> Self { Self::new(uuid, COMMAND_UDP, address, port) }
-    fn new(uuid: [u8; 16], command: u8, address: &str, port: u16) -> Self { Self { uuid, command, address: address.to_owned(), port } }
+    pub fn tcp(uuid: [u8; 16], address: &str, port: u16) -> Self {
+        Self::new(uuid, COMMAND_TCP, address, port)
+    }
+    pub fn udp(uuid: [u8; 16], address: &str, port: u16) -> Self {
+        Self::new(uuid, COMMAND_UDP, address, port)
+    }
+    fn new(uuid: [u8; 16], command: u8, address: &str, port: u16) -> Self {
+        Self {
+            uuid,
+            command,
+            address: address.to_owned(),
+            port,
+        }
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
-        out.push(0); out.extend_from_slice(&self.uuid); out.push(0); out.push(self.command);
-        write_address(&mut out, &self.address, self.port); out
+        out.push(0);
+        out.extend_from_slice(&self.uuid);
+        out.push(0);
+        out.push(self.command);
+        write_address(&mut out, &self.address, self.port);
+        out
     }
     pub fn decode(bytes: &[u8]) -> EncResult<(Self, usize)> {
-        if bytes.len() < 19 { return Err(EncError::Record("VLESS request is truncated".into())); }
-        if bytes[0] != 0 { return Err(EncError::Record("unsupported VLESS version".into())); }
+        if bytes.len() < 19 {
+            return Err(EncError::Record("VLESS request is truncated".into()));
+        }
+        if bytes[0] != 0 {
+            return Err(EncError::Record("unsupported VLESS version".into()));
+        }
         let uuid = <[u8; 16]>::try_from(&bytes[1..17]).unwrap();
         let command_at = 18 + usize::from(bytes[17]);
-        if bytes.len() <= command_at { return Err(EncError::Record("VLESS command is missing".into())); }
+        if bytes.len() <= command_at {
+            return Err(EncError::Record("VLESS command is missing".into()));
+        }
         let (address, port, consumed) = read_address(&bytes[command_at + 1..])?;
-        Ok((Self { uuid, command: bytes[command_at], address, port }, command_at + 1 + consumed))
+        Ok((
+            Self {
+                uuid,
+                command: bytes[command_at],
+                address,
+                port,
+            },
+            command_at + 1 + consumed,
+        ))
     }
 }
 
-pub fn encode_response() -> [u8; 2] { [0, 0] }
+pub fn encode_response() -> [u8; 2] {
+    [0, 0]
+}
 pub fn decode_response(bytes: &[u8]) -> EncResult<usize> {
-    if bytes.len() < 2 || bytes[0] != 0 { return Err(EncError::Record("invalid VLESS response".into())); }
+    if bytes.len() < 2 || bytes[0] != 0 {
+        return Err(EncError::Record("invalid VLESS response".into()));
+    }
     Ok(2 + usize::from(bytes[1]))
 }
 
 fn write_address(out: &mut Vec<u8>, address: &str, port: u16) {
     out.extend_from_slice(&port.to_be_bytes());
-    if let Ok(ip) = address.parse::<Ipv4Addr>() { out.push(1); out.extend_from_slice(&ip.octets()); }
-    else if let Ok(ip) = address.parse::<Ipv6Addr>() { out.push(3); out.extend_from_slice(&ip.octets()); }
-    else { out.push(2); out.push(address.len() as u8); out.extend_from_slice(address.as_bytes()); }
+    if let Ok(ip) = address.parse::<Ipv4Addr>() {
+        out.push(1);
+        out.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = address.parse::<Ipv6Addr>() {
+        out.push(3);
+        out.extend_from_slice(&ip.octets());
+    } else {
+        out.push(2);
+        out.push(address.len() as u8);
+        out.extend_from_slice(address.as_bytes());
+    }
 }
 
 fn read_address(bytes: &[u8]) -> EncResult<(String, u16, usize)> {
-    if bytes.len() < 4 { return Err(EncError::Record("VLESS address is truncated".into())); }
+    if bytes.len() < 4 {
+        return Err(EncError::Record("VLESS address is truncated".into()));
+    }
     let port = u16::from_be_bytes([bytes[0], bytes[1]]);
     match bytes[2] {
-        1 => Ok((Ipv4Addr::new(bytes[3], bytes[4], bytes[5], bytes[6]).to_string(), port, 7)),
+        1 => Ok((
+            Ipv4Addr::new(bytes[3], bytes[4], bytes[5], bytes[6]).to_string(),
+            port,
+            7,
+        )),
         2 => {
-            let len = usize::from(*bytes.get(3).ok_or_else(|| EncError::Record("truncated domain".into()))?);
+            let len = usize::from(
+                *bytes
+                    .get(3)
+                    .ok_or_else(|| EncError::Record("truncated domain".into()))?,
+            );
             let end = 4 + len;
-            let domain = std::str::from_utf8(&bytes[4..end]).map_err(|_| EncError::Record("domain is not UTF-8".into()))?.to_owned();
+            let domain = std::str::from_utf8(&bytes[4..end])
+                .map_err(|_| EncError::Record("domain is not UTF-8".into()))?
+                .to_owned();
             Ok((domain, port, end))
         }
         3 => {
-            let mut octets = [0u8; 16]; octets.copy_from_slice(&bytes[3..19]);
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&bytes[3..19]);
             Ok((Ipv6Addr::from(octets).to_string(), port, 19))
         }
         other => Err(EncError::Record(format!("unknown address type {other}"))),
@@ -1023,28 +1248,57 @@ fn read_address(bytes: &[u8]) -> EncResult<(String, u16, usize)> {
 }
 
 pub fn parse_uuid(raw: &str) -> EncResult<[u8; 16]> {
-    Ok(*uuid::Uuid::parse_str(raw).map_err(|_| EncError::Parameter(format!("invalid UUID: {raw}")))?.as_bytes())
+    Ok(*uuid::Uuid::parse_str(raw)
+        .map_err(|_| EncError::Parameter(format!("invalid UUID: {raw}")))?
+        .as_bytes())
 }
 
-pub struct GeneratedKeys { pub decryption: String, pub encryption: String, pub uuid: String }
+pub struct GeneratedKeys {
+    pub decryption: String,
+    pub encryption: String,
+    pub uuid: String,
+}
 
-pub fn generate_keys(kind: &str, appearance: &str, ticket: &str, rtt: &str, server_padding: &str, client_padding: &str) -> EncResult<GeneratedKeys> {
+pub fn generate_keys(
+    kind: &str,
+    appearance: &str,
+    ticket: &str,
+    rtt: &str,
+    server_padding: &str,
+    client_padding: &str,
+) -> EncResult<GeneratedKeys> {
     let (server_key, client_key) = match kind {
         "x25519" => {
             let secret = StaticSecret::random_from_rng(rand::thread_rng());
             let public = PublicKey::from(&secret);
-            (URL_SAFE_NO_PAD.encode(secret.to_bytes()), URL_SAFE_NO_PAD.encode(public.as_bytes()))
+            (
+                URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+                URL_SAFE_NO_PAD.encode(public.as_bytes()),
+            )
         }
         "mlkem768" => {
-            let mut seed = [0u8; 64]; rand::thread_rng().fill_bytes(&mut seed);
+            let mut seed = [0u8; 64];
+            rand::thread_rng().fill_bytes(&mut seed);
             let (d, z) = seed.split_at(32);
-            let (encapsulation, _) = KG::keygen_from_seed(d.try_into().unwrap(), z.try_into().unwrap());
-            (URL_SAFE_NO_PAD.encode(seed), URL_SAFE_NO_PAD.encode(encapsulation.into_bytes()))
+            let (encapsulation, _) =
+                KG::keygen_from_seed(d.try_into().unwrap(), z.try_into().unwrap());
+            (
+                URL_SAFE_NO_PAD.encode(seed),
+                URL_SAFE_NO_PAD.encode(encapsulation.into_bytes()),
+            )
         }
         other => return Err(EncError::Parameter(format!("unknown key type: {other}"))),
     };
-    let server_middle = if server_padding.is_empty() { ticket.to_owned() } else { format!("{ticket}.{server_padding}") };
-    let client_middle = if client_padding.is_empty() { rtt.to_owned() } else { format!("{rtt}.{client_padding}") };
+    let server_middle = if server_padding.is_empty() {
+        ticket.to_owned()
+    } else {
+        format!("{ticket}.{server_padding}")
+    };
+    let client_middle = if client_padding.is_empty() {
+        rtt.to_owned()
+    } else {
+        format!("{rtt}.{client_padding}")
+    };
     Ok(GeneratedKeys {
         decryption: format!("mlkem768x25519plus.{appearance}.{server_middle}.{server_key}"),
         encryption: format!("mlkem768x25519plus.{appearance}.{client_middle}.{client_key}"),
@@ -1052,32 +1306,70 @@ pub fn generate_keys(kind: &str, appearance: &str, ticket: &str, rtt: &str, serv
     })
 }
 
-pub fn share_uri(id: &str, host: &str, port: u16, encryption: &str, network: &str, remark: &str) -> String {
-    let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() };
-    format!("vless://{id}@{host}:{port}?encryption={}&security=none&type={}#{}", url_encode(encryption), url_encode(network), url_encode(remark))
+pub fn share_uri(
+    id: &str,
+    host: &str,
+    port: u16,
+    encryption: &str,
+    network: &str,
+    remark: &str,
+) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    format!(
+        "vless://{id}@{host}:{port}?encryption={}&security=none&type={}#{}",
+        url_encode(encryption),
+        url_encode(network),
+        url_encode(remark)
+    )
 }
 
 fn url_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => out.push(byte as char),
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
 }
 
-fn now_unix() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_secs() as i64).unwrap_or(0) }
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or(0)
+}
 fn aes_hardware() -> bool {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    { std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq") }
+    {
+        std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq")
+    }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    { false }
+    {
+        false
+    }
 }
 
 pub fn encode_xudp_packet(payload: &[u8]) -> EncResult<Vec<u8>> {
-    if payload.len() > u16::MAX as usize { return Err(EncError::Record("XUDP packet exceeds 65535 bytes".into())); }
+    if payload.len() > u16::MAX as usize {
+        return Err(EncError::Record("XUDP packet exceeds 65535 bytes".into()));
+    }
     let mut packet = Vec::with_capacity(payload.len() + 2);
     packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     packet.extend_from_slice(payload);
@@ -1085,10 +1377,14 @@ pub fn encode_xudp_packet(payload: &[u8]) -> EncResult<Vec<u8>> {
 }
 
 pub fn decode_xudp_packet(packet: &[u8]) -> EncResult<(Vec<u8>, usize)> {
-    if packet.len() < 2 { return Err(EncError::Record("XUDP packet is truncated".into())); }
+    if packet.len() < 2 {
+        return Err(EncError::Record("XUDP packet is truncated".into()));
+    }
     let length = usize::from(u16::from_be_bytes([packet[0], packet[1]]));
     let end = 2 + length;
-    if packet.len() < end { return Err(EncError::Record("XUDP payload is truncated".into())); }
+    if packet.len() < end {
+        return Err(EncError::Record("XUDP payload is truncated".into()));
+    }
     Ok((packet[2..end].to_vec(), end))
 }
 
@@ -1105,7 +1401,15 @@ mod tests {
         assert_eq!(client.rtt, RttMode::Zero);
         assert_eq!(server.keys[0].len(), 64);
         assert_eq!(client.keys[0].len(), MLKEM_EK_LEN);
-        assert!(share_uri(&generated.uuid, "203.0.113.10", 443, &generated.encryption, "tcp", "node 1").starts_with("vless://"));
+        assert!(share_uri(
+            &generated.uuid,
+            "203.0.113.10",
+            443,
+            &generated.encryption,
+            "tcp",
+            "node 1"
+        )
+        .starts_with("vless://"));
     }
     #[test]
     fn vless_header_round_trip() {
@@ -1117,22 +1421,43 @@ mod tests {
     }
     #[tokio::test]
     async fn encrypted_session_round_trip() {
-        let generated = generate_keys("x25519", "random", "0s", "1rtt", "100-35-40", "100-35-40").unwrap();
-        let server = ServerInstance::new(&parse_encryption(&generated.decryption, false).unwrap()).unwrap();
-        let client = ClientInstance::new(&parse_encryption(&generated.encryption, true).unwrap()).unwrap();
+        let generated =
+            generate_keys("x25519", "random", "0s", "1rtt", "100-35-40", "100-35-40").unwrap();
+        let server =
+            ServerInstance::new(&parse_encryption(&generated.decryption, false).unwrap()).unwrap();
+        let client =
+            ClientInstance::new(&parse_encryption(&generated.encryption, true).unwrap()).unwrap();
         let (mut left, mut right) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
             let mut session = server.handshake(&mut right).await.unwrap();
             let request = session.read_record(&mut right).await.unwrap();
-            session.write_record(&mut right, &encode_response()).await.unwrap();
+            session
+                .write_record(&mut right, &encode_response())
+                .await
+                .unwrap();
             session.write_record(&mut right, b"pong").await.unwrap();
             request
         });
         let mut session = client.handshake(&mut left).await.unwrap();
-        session.write_record(&mut left, &VlessRequest::tcp([9; 16], "1.2.3.4", 80).encode()).await.unwrap();
-        assert_eq!(session.read_record(&mut left).await.unwrap(), encode_response());
+        session
+            .write_record(
+                &mut left,
+                &VlessRequest::tcp([9; 16], "1.2.3.4", 80).encode(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session.read_record(&mut left).await.unwrap(),
+            encode_response()
+        );
         assert_eq!(session.read_record(&mut left).await.unwrap(), b"pong");
-        assert_eq!(VlessRequest::decode(&server_task.await.unwrap()).unwrap().0.address, "1.2.3.4");
+        assert_eq!(
+            VlessRequest::decode(&server_task.await.unwrap())
+                .unwrap()
+                .0
+                .address,
+            "1.2.3.4"
+        );
     }
 
     #[test]

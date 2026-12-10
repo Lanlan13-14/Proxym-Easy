@@ -33,7 +33,9 @@ impl Router {
             crate::config::Inbound::VlessEnc(v) if v.tag == inbound => Some(v.outbound.as_str()),
             _ => None,
         });
-        fallback.and_then(|tag| self.find(tag)).unwrap_or(&self.config.outbounds[0])
+        fallback
+            .and_then(|tag| self.find(tag))
+            .unwrap_or(&self.config.outbounds[0])
     }
 
     fn find(&self, tag: &str) -> Option<&Outbound> {
@@ -43,12 +45,25 @@ impl Router {
 
 fn matches_rule(rule: &Rule, inbound: &str, destination: &Destination, ip: Option<IpAddr>) -> bool {
     let inbound_ok = rule.inbound.is_empty() || rule.inbound.iter().any(|item| item == inbound);
-    let domain_ok = rule.domain.is_empty() || rule.domain.iter().any(|suffix| {
-        destination.host == *suffix || destination.host.ends_with(&format!(".{suffix}"))
-    });
-    let ip_ok = rule.ip.is_empty() || ip.is_some_and(|actual| rule.ip.iter().any(|expected| expected.parse::<IpAddr>().ok() == Some(actual)));
+    let domain_ok = rule.domain.is_empty()
+        || rule.domain.iter().any(|suffix| {
+            destination.host == *suffix || destination.host.ends_with(&format!(".{suffix}"))
+        });
+    let ip_ok = rule.ip.is_empty()
+        || ip.is_some_and(|actual| {
+            rule.ip
+                .iter()
+                .any(|expected| expected.parse::<IpAddr>().ok() == Some(actual))
+        });
     let port_ok = rule.port.is_empty() || rule.port.contains(&destination.port);
-    inbound_ok && domain_ok && ip_ok && port_ok && !(rule.inbound.is_empty() && rule.domain.is_empty() && rule.ip.is_empty() && rule.port.is_empty())
+    inbound_ok
+        && domain_ok
+        && ip_ok
+        && port_ok
+        && !(rule.inbound.is_empty()
+            && rule.domain.is_empty()
+            && rule.ip.is_empty()
+            && rule.port.is_empty())
 }
 
 #[cfg(test)]
@@ -63,19 +78,55 @@ mod tests {
             runtime: Default::default(),
             dns: Default::default(),
             inbounds: vec![Inbound::Socks(SocksInbound {
-                tag: "socks".into(), listen: "127.0.0.1".into(), port: 1080,
-                authentication: SocksAuth::None, udp: false, outbound: "direct".into(),
+                tag: "socks".into(),
+                listen: "127.0.0.1".into(),
+                port: 1080,
+                authentication: SocksAuth::None,
+                udp: false,
+                outbound: "direct".into(),
             })],
             outbounds: vec![
-                Outbound::Direct(DirectOutbound { tag: "direct".into() }),
-                Outbound::Direct(DirectOutbound { tag: "proxy".into() }),
+                Outbound::Direct(DirectOutbound {
+                    tag: "direct".into(),
+                }),
+                Outbound::Direct(DirectOutbound {
+                    tag: "proxy".into(),
+                }),
             ],
-            routing: crate::config::Routing { rules: vec![Rule {
-                inbound: vec!["socks".into()], domain: vec!["example.com".into()], ip: vec![], port: vec![], outbound: "proxy".into(),
-            }] },
+            routing: crate::config::Routing {
+                rules: vec![Rule {
+                    inbound: vec!["socks".into()],
+                    domain: vec!["example.com".into()],
+                    ip: vec![],
+                    port: vec![],
+                    outbound: "proxy".into(),
+                }],
+            },
         };
         let router = Router::new(Arc::new(config));
-        assert_eq!(router.select("socks", &Destination { host: "a.example.com".into(), port: 443 }).tag(), "proxy");
-        assert_eq!(router.select("socks", &Destination { host: "other.test".into(), port: 443 }).tag(), "direct");
+        assert_eq!(
+            router
+                .select(
+                    "socks",
+                    &Destination {
+                        host: "a.example.com".into(),
+                        port: 443
+                    }
+                )
+                .tag(),
+            "proxy"
+        );
+        assert_eq!(
+            router
+                .select(
+                    "socks",
+                    &Destination {
+                        host: "other.test".into(),
+                        port: 443
+                    }
+                )
+                .tag(),
+            "direct"
+        );
     }
 }

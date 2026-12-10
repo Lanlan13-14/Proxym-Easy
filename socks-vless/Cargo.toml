@@ -1,18 +1,22 @@
 [package]
 name = "socks-vless"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Multi-inbound SOCKS5 and Xray VLESS Encryption proxy"
 license = "MIT"
 publish = false
 
+[lib]
+name = "socks_vless"
+path = "src/lib.rs"
+
 [[bin]]
 name = "socks-vless"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

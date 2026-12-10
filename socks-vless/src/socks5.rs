@@ -38,7 +38,100 @@ pub struct SocksRequest {
 pub const CONNECT: u8 = 1;
 pub const UDP_ASSOCIATE: u8 = 3;
 
-pub async fn accept(stream: &mut TcpStream, credential: &SocksCredential) -> SocksResult<SocksRequest> {
+pub async fn client_connect(
+    stream: &mut TcpStream,
+    destination: &crate::router::Destination,
+    username: &str,
+    password: &str,
+) -> SocksResult<()> {
+    client_command(
+        stream,
+        CONNECT,
+        &destination.host,
+        destination.port,
+        username,
+        password,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn client_udp_associate(
+    stream: &mut TcpStream,
+    username: &str,
+    password: &str,
+) -> SocksResult<SocketAddr> {
+    let bound = client_command(stream, UDP_ASSOCIATE, "0.0.0.0", 0, username, password).await?;
+    Ok(bound)
+}
+
+async fn client_command(
+    stream: &mut TcpStream,
+    command: u8,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+) -> SocksResult<SocketAddr> {
+    let method = u8::from(!username.is_empty());
+    let offered = if method == 2 { vec![2] } else { vec![0] };
+    let mut greeting = vec![5, offered.len() as u8];
+    greeting.extend_from_slice(&offered);
+    stream.write_all(&greeting).await?;
+    stream.flush().await?;
+    let mut selected = [0u8; 2];
+    stream.read_exact(&mut selected).await.map_err(closed)?;
+    if selected != [5, method] {
+        return Err(SocksError::Authentication);
+    }
+    if method == 2 {
+        stream.write_all(&[1, username.len() as u8]).await?;
+        stream.write_all(username.as_bytes()).await?;
+        stream.write_all(&[password.len() as u8]).await?;
+        stream.write_all(password.as_bytes()).await?;
+        let mut auth = [0u8; 2];
+        stream.read_exact(&mut auth).await.map_err(closed)?;
+        if auth != [1, 0] {
+            return Err(SocksError::Authentication);
+        }
+    }
+    let mut request = vec![5, command, 0];
+    encode_address(&mut request, host, port);
+    stream.write_all(&request).await?;
+    stream.flush().await?;
+    let mut response = [0u8; 4];
+    stream.read_exact(&mut response).await.map_err(closed)?;
+    if response[0] != 5 {
+        return Err(SocksError::Version(response[0]));
+    }
+    if response[1] != 0 {
+        return Err(SocksError::Command(response[1]));
+    }
+    let (host, port) = read_address(stream, response[3]).await?;
+    format!("{host}:{port}")
+        .parse()
+        .map_err(|_| SocksError::AddressType(response[3]))
+}
+
+fn encode_address(out: &mut Vec<u8>, host: &str, port: u16) {
+    if let Ok(IpAddr::V4(ip)) = host.parse() {
+        out.push(1);
+        out.extend_from_slice(&ip.octets());
+    } else if let Ok(IpAddr::V6(ip)) = host.parse() {
+        out.push(4);
+        out.extend_from_slice(&ip.octets());
+    } else {
+        out.push(3);
+        out.push(host.len() as u8);
+        out.extend_from_slice(host.as_bytes());
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+}
+
+pub async fn accept(
+    stream: &mut TcpStream,
+    credential: &SocksCredential,
+) -> SocksResult<SocksRequest> {
     let mut methods = [0u8; 2];
     stream.read_exact(&mut methods).await.map_err(closed)?;
     if methods[0] != 5 {
@@ -55,6 +148,7 @@ pub async fn accept(stream: &mut TcpStream, credential: &SocksCredential) -> Soc
         return Err(SocksError::Authentication);
     }
     stream.write_all(&[5, required]).await?;
+    stream.flush().await?;
     if required == 2 {
         authenticate(stream, credential).await?;
     }
@@ -69,7 +163,11 @@ pub async fn accept(stream: &mut TcpStream, credential: &SocksCredential) -> Soc
         return Err(SocksError::Command(head[1]));
     }
     let (host, port) = read_address(stream, head[3]).await?;
-    Ok(SocksRequest { command: head[1], host, port })
+    Ok(SocksRequest {
+        command: head[1],
+        host,
+        port,
+    })
 }
 
 pub async fn reply_success(stream: &mut TcpStream, bound: SocketAddr) -> SocksResult<()> {
@@ -81,7 +179,9 @@ pub async fn reply_failure(stream: &mut TcpStream) -> SocksResult<()> {
 }
 
 async fn authenticate(stream: &mut TcpStream, credential: &SocksCredential) -> SocksResult<()> {
-    let SocksCredential::Password { username, password } = credential else { return Ok(()) };
+    let SocksCredential::Password { username, password } = credential else {
+        return Ok(());
+    };
     let version = stream.read_u8().await.map_err(closed)?;
     if version != 1 {
         return Err(SocksError::Authentication);
@@ -94,7 +194,12 @@ async fn authenticate(stream: &mut TcpStream, credential: &SocksCredential) -> S
     stream.read_exact(&mut pass).await.map_err(closed)?;
     let ok = user == username.as_bytes() && pass == password.as_bytes();
     stream.write_all(&[1, if ok { 0 } else { 1 }]).await?;
-    if ok { Ok(()) } else { Err(SocksError::Authentication) }
+    stream.flush().await?;
+    if ok {
+        Ok(())
+    } else {
+        Err(SocksError::Authentication)
+    }
 }
 
 async fn read_address(stream: &mut TcpStream, kind: u8) -> SocksResult<(String, u16)> {
@@ -142,7 +247,11 @@ async fn reply(stream: &mut TcpStream, status: u8, bound: &SocketAddr) -> SocksR
 }
 
 fn closed(error: std::io::Error) -> SocksError {
-    if error.kind() == std::io::ErrorKind::UnexpectedEof { SocksError::Closed } else { SocksError::Io(error) }
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        SocksError::Closed
+    } else {
+        SocksError::Io(error)
+    }
 }
 
 pub fn encode_udp_packet(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
@@ -168,12 +277,22 @@ pub fn decode_udp_packet(packet: &[u8]) -> SocksResult<(String, u16, Vec<u8>)> {
         return Err(SocksError::AddressType(0));
     }
     let (host, next) = match packet[3] {
-        1 => (IpAddr::from(<[u8; 4]>::try_from(&packet[4..8]).unwrap()).to_string(), 8),
-        4 => (IpAddr::from(<[u8; 16]>::try_from(&packet[4..20]).unwrap()).to_string(), 20),
+        1 => (
+            IpAddr::from(<[u8; 4]>::try_from(&packet[4..8]).unwrap()).to_string(),
+            8,
+        ),
+        4 => (
+            IpAddr::from(<[u8; 16]>::try_from(&packet[4..20]).unwrap()).to_string(),
+            20,
+        ),
         3 => {
             let len = usize::from(packet[4]);
             let end = 5 + len;
-            (String::from_utf8(packet[5..end].to_vec()).map_err(|_| SocksError::AddressType(3))?, end)
+            (
+                String::from_utf8(packet[5..end].to_vec())
+                    .map_err(|_| SocksError::AddressType(3))?,
+                end,
+            )
         }
         other => return Err(SocksError::AddressType(other)),
     };
@@ -194,13 +313,24 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let request = accept(&mut stream, &SocksCredential::Password { username: "u".into(), password: "p".into() }).await.unwrap();
+            let request = accept(
+                &mut stream,
+                &SocksCredential::Password {
+                    username: "u".into(),
+                    password: "p".into(),
+                },
+            )
+            .await
+            .unwrap();
             let bound = stream.local_addr().unwrap();
             reply_success(&mut stream, bound).await.unwrap();
             request
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        client.write_all(&[5, 1, 2, 1, 1, b'u', 1, b'p', 5, 1, 0, 1, 1, 2, 3, 4, 0, 80]).await.unwrap();
+        client
+            .write_all(&[5, 1, 2, 1, 1, b'u', 1, b'p', 5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
+            .await
+            .unwrap();
         let mut response = [0u8; 2];
         client.read_exact(&mut response).await.unwrap();
         assert_eq!(response, [5, 2]);

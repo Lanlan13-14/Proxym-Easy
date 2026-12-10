@@ -8,9 +8,15 @@ use crate::vless_enc::{self, EncError};
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("cannot read {path}: {source}")]
-    Read { path: String, source: std::io::Error },
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
     #[error("cannot parse {path}: {source}")]
-    Parse { path: String, source: serde_yaml::Error },
+    Parse {
+        path: String,
+        source: serde_yaml::Error,
+    },
     #[error("{0}")]
     Invalid(String),
 }
@@ -41,21 +47,17 @@ pub struct LogConfig {
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { level: default_log_level() }
+        Self {
+            level: default_log_level(),
+        }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     #[serde(default)]
     pub worker_threads: Option<usize>,
-}
-
-impl Default for RuntimeConfig {
-    fn default() -> Self {
-        Self { worker_threads: None }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -106,17 +108,15 @@ pub struct SocksInbound {
     pub outbound: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SocksAuth {
+    #[default]
     None,
-    Password { username: String, password: String },
-}
-
-impl Default for SocksAuth {
-    fn default() -> Self {
-        Self::None
-    }
+    Password {
+        username: String,
+        password: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -137,6 +137,7 @@ pub struct VlessEncInbound {
 #[serde(tag = "protocol", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Outbound {
     Direct(DirectOutbound),
+    Socks(SocksOutbound),
     VlessEnc(VlessEncOutbound),
 }
 
@@ -144,6 +145,20 @@ pub enum Outbound {
 #[serde(deny_unknown_fields)]
 pub struct DirectOutbound {
     pub tag: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocksOutbound {
+    pub tag: String,
+    pub address: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_udp")]
+    pub udp: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -193,12 +208,25 @@ impl Config {
         Ok(config)
     }
 
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let config: Self = serde_yaml::from_str(text).map_err(|source| ConfigError::Parse {
+            path: "<memory>".into(),
+            source,
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.inbounds.is_empty() {
-            return Err(ConfigError::Invalid("at least one inbound is required".into()));
+            return Err(ConfigError::Invalid(
+                "at least one inbound is required".into(),
+            ));
         }
         if self.outbounds.is_empty() {
-            return Err(ConfigError::Invalid("at least one outbound is required".into()));
+            return Err(ConfigError::Invalid(
+                "at least one outbound is required".into(),
+            ));
         }
         let mut inbound_tags = Vec::new();
         for inbound in &self.inbounds {
@@ -211,38 +239,65 @@ impl Config {
                     vless_enc::parse_uuid(&v.uuid).map_err(invalid)?;
                     vless_enc::parse_encryption(&v.decryption, false).map_err(invalid)?;
                     if v.network != "tcp" {
-                        return Err(ConfigError::Invalid(format!("{}: only tcp transport is implemented", v.tag)));
+                        return Err(ConfigError::Invalid(format!(
+                            "{}: only tcp transport is implemented",
+                            v.tag
+                        )));
                     }
                     (v.tag.as_str(), v.outbound.as_str())
                 }
             };
-            if !inbound_tags.iter().any(|existing: &&str| *existing == tag) {
+            if !inbound_tags.contains(&tag) {
                 inbound_tags.push(tag);
             } else {
-                return Err(ConfigError::Invalid(format!("duplicate inbound tag: {tag}")));
+                return Err(ConfigError::Invalid(format!(
+                    "duplicate inbound tag: {tag}"
+                )));
             }
             if !self.outbounds.iter().any(|item| item.tag() == outbound) {
-                return Err(ConfigError::Invalid(format!("{tag}: outbound {outbound} does not exist")));
+                return Err(ConfigError::Invalid(format!(
+                    "{tag}: outbound {outbound} does not exist"
+                )));
             }
         }
         let mut outbound_tags = Vec::new();
         for outbound in &self.outbounds {
             let tag = outbound.tag();
-            if outbound_tags.iter().any(|existing: &&str| *existing == tag) {
-                return Err(ConfigError::Invalid(format!("duplicate outbound tag: {tag}")));
+            if outbound_tags.contains(&tag) {
+                return Err(ConfigError::Invalid(format!(
+                    "duplicate outbound tag: {tag}"
+                )));
             }
             outbound_tags.push(tag);
+            if let Outbound::Socks(v) = outbound {
+                if (!v.username.is_empty() || !v.password.is_empty())
+                    && (v.username.is_empty() || v.username.len() > 255 || v.password.len() > 255)
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "{tag}: SOCKS username/password length is invalid"
+                    )));
+                }
+            }
             if let Outbound::VlessEnc(v) = outbound {
                 vless_enc::parse_uuid(&v.uuid).map_err(invalid)?;
                 vless_enc::parse_encryption(&v.encryption, true).map_err(invalid)?;
                 if v.network != "tcp" {
-                    return Err(ConfigError::Invalid(format!("{tag}: only tcp transport is implemented")));
+                    return Err(ConfigError::Invalid(format!(
+                        "{tag}: only tcp transport is implemented"
+                    )));
                 }
             }
         }
         for rule in &self.routing.rules {
-            if !self.outbounds.iter().any(|item| item.tag() == rule.outbound) {
-                return Err(ConfigError::Invalid(format!("routing outbound {} does not exist", rule.outbound)));
+            if !self
+                .outbounds
+                .iter()
+                .any(|item| item.tag() == rule.outbound)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "routing outbound {} does not exist",
+                    rule.outbound
+                )));
             }
         }
         Ok(())
@@ -253,6 +308,7 @@ impl Outbound {
     pub fn tag(&self) -> &str {
         match self {
             Self::Direct(v) => &v.tag,
+            Self::Socks(v) => &v.tag,
             Self::VlessEnc(v) => &v.tag,
         }
     }
@@ -261,7 +317,9 @@ impl Outbound {
 fn check_auth(auth: &SocksAuth) -> Result<(), ConfigError> {
     if let SocksAuth::Password { username, password } = auth {
         if username.is_empty() || username.len() > 255 || password.len() > 255 {
-            return Err(ConfigError::Invalid("SOCKS username/password length is invalid".into()));
+            return Err(ConfigError::Invalid(
+                "SOCKS username/password length is invalid".into(),
+            ));
         }
     }
     Ok(())
@@ -273,13 +331,34 @@ fn invalid(error: EncError) -> ConfigError {
 
 pub fn default_path() -> PathBuf {
     let local = PathBuf::from("config.yaml");
-    if local.is_file() { local } else { PathBuf::from("/etc/socks-vless/config.yaml") }
+    if local.is_file() {
+        local
+    } else {
+        PathBuf::from("/etc/socks-vless/config.yaml")
+    }
 }
 
-fn default_log_level() -> String { "info".into() }
-fn default_listen() -> String { "0.0.0.0".into() }
-fn default_network() -> String { "tcp".into() }
-fn default_doh() -> String { "https://dns.google/dns-query".into() }
-fn default_timeout() -> u64 { 3000 }
-fn default_retries() -> u8 { 2 }
-fn default_cache_ttl() -> u64 { 300 }
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_listen() -> String {
+    "0.0.0.0".into()
+}
+fn default_network() -> String {
+    "tcp".into()
+}
+fn default_udp() -> bool {
+    true
+}
+fn default_doh() -> String {
+    "https://dns.google/dns-query".into()
+}
+fn default_timeout() -> u64 {
+    3000
+}
+fn default_retries() -> u8 {
+    2
+}
+fn default_cache_ttl() -> u64 {
+    300
+}

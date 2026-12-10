@@ -44,13 +44,22 @@ inbounds:
     port: 443
     uuid: 11111111-1111-4111-8111-111111111111
     # 32 字节示例私钥，仅用于通过配置校验；部署时用 deploy.sh generate 替换。
-    decryption: mlkem768x25519plus.xorpub.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    decryption: mlkem768x25519plus.xorpub.600s.tAz9-TEQfenWHNhiRfhv1wrJ3WJANcXoiVSH_9aitxA
     network: tcp
     outbound: direct
 
 outbounds:
   - protocol: direct
     tag: direct
+
+  # 一个 VLESS ENC 入站可通过 outbound: socks-out 对应一个 SOCKS5 出站。
+  - protocol: socks
+    tag: socks-out
+    address: 127.0.0.1
+    port: 1080
+    username: ""
+    password: ""
+    udp: true
 
   # encryption 是客户端公钥串，必须与服务端 decryption 成对。
   - protocol: vless-enc
@@ -59,7 +68,7 @@ outbounds:
     port: 443
     uuid: 11111111-1111-4111-8111-111111111111
     # 对应上面示例私钥的 X25519 公钥；生产配置必须成对重新生成。
-    encryption: mlkem768x25519plus.xorpub.0rtt.qRVsqEt3L0l9R2ZxY8mGfYkQj3mUoP0nB7cVwQ2sT1A
+    encryption: mlkem768x25519plus.xorpub.0rtt.cnTZEsFNM3ZVVP0wsuk3aFH5AZe6Dwe5S4Od1uuZB0Y
     network: tcp
 
 routing:

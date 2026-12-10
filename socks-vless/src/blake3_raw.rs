@@ -39,7 +39,13 @@ fn hash(input: &[u8], key: &[u32; 8], _flags_base: u32, context: bool) -> [u32; 
         let mut block = [0u8; BLOCK];
         let rest = &input[offset..];
         block[..rest.len()].copy_from_slice(rest);
-        return compress(&chaining, &words(&block), 0, rest.len() as u32, derive | (1 << 0) | (1 << 1) | (1 << 3));
+        return compress(
+            &chaining,
+            &words(&block),
+            0,
+            rest.len() as u32,
+            derive | (1 << 0) | (1 << 1) | (1 << 3),
+        );
     }
     let mut chunks = Vec::new();
     for (index, chunk) in input.chunks(CHUNK).enumerate() {
@@ -50,7 +56,13 @@ fn hash(input: &[u8], key: &[u32; 8], _flags_base: u32, context: bool) -> [u32; 
     parent_tree(&chunks, key, derive)
 }
 
-fn chunk_hash(chunk: &[u8], key: &[u32; 8], counter: u64, derive: u32, last_chunk: bool) -> [u32; 8] {
+fn chunk_hash(
+    chunk: &[u8],
+    key: &[u32; 8],
+    counter: u64,
+    derive: u32,
+    last_chunk: bool,
+) -> [u32; 8] {
     let mut chaining = *key;
     let mut offset = 0usize;
     let start = 1 << 0;
@@ -65,21 +77,33 @@ fn chunk_hash(chunk: &[u8], key: &[u32; 8], counter: u64, derive: u32, last_chun
     let rest = &chunk[offset..];
     block[..rest.len()].copy_from_slice(rest);
     let mut flags = derive | (1 << 1);
-    if offset == 0 { flags |= start; }
-    if last_chunk { flags |= 1 << 3; }
+    if offset == 0 {
+        flags |= start;
+    }
+    if last_chunk {
+        flags |= 1 << 3;
+    }
     compress(&chaining, &words(&block), counter, rest.len() as u32, flags)
 }
 
 fn parent_tree(children: &[[u32; 8]], key: &[u32; 8], derive: u32) -> [u32; 8] {
-    if children.len() == 1 { return children[0]; }
+    if children.len() == 1 {
+        return children[0];
+    }
     let mut parents = Vec::new();
     for pair in children.chunks(2) {
         if pair.len() == 2 {
             let mut message = [0u32; 16];
             message[..8].copy_from_slice(&pair[0]);
             message[8..].copy_from_slice(&pair[1]);
-            let last = parents.len() + 1 == children.chunks(2).len() && children.len().is_multiple_of(2);
-            let flags = derive | (1 << 2) | if last && children.len() <= 2 { 1 << 3 } else { 0 };
+            let last = parents.len() + 1 == children.chunks(2).len() && children.len() % 2 == 0;
+            let flags = derive
+                | (1 << 2)
+                | if last && children.len() <= 2 {
+                    1 << 3
+                } else {
+                    0
+                };
             parents.push(compress(key, &message, 0, 64, flags));
         } else {
             parents.push(pair[0]);
@@ -88,7 +112,13 @@ fn parent_tree(children: &[[u32; 8]], key: &[u32; 8], derive: u32) -> [u32; 8] {
     parent_tree(&parents, key, derive)
 }
 
-fn compress(chaining: &[u32; 8], message: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 8] {
+fn compress(
+    chaining: &[u32; 8],
+    message: &[u32; 16],
+    counter: u64,
+    len: u32,
+    flags: u32,
+) -> [u32; 8] {
     let mut state = [0u32; 16];
     state[..8].copy_from_slice(chaining);
     state[8..12].copy_from_slice(&IV[..4]);
@@ -96,8 +126,7 @@ fn compress(chaining: &[u32; 8], message: &[u32; 16], counter: u64, len: u32, fl
     state[13] = (counter >> 32) as u32;
     state[14] = len;
     state[15] = flags;
-    for round in 0..7 {
-        let s = MSG_SCHEDULE[round];
+    for s in MSG_SCHEDULE {
         g(&mut state, 0, 4, 8, 12, message[s[0]], message[s[1]]);
         g(&mut state, 1, 5, 9, 13, message[s[2]], message[s[3]]);
         g(&mut state, 2, 6, 10, 14, message[s[4]], message[s[5]]);
@@ -108,7 +137,9 @@ fn compress(chaining: &[u32; 8], message: &[u32; 16], counter: u64, len: u32, fl
         g(&mut state, 3, 4, 9, 14, message[s[14]], message[s[15]]);
     }
     let mut out = [0u32; 8];
-    for i in 0..8 { out[i] = state[i] ^ state[i + 8]; }
+    for i in 0..8 {
+        out[i] = state[i] ^ state[i + 8];
+    }
     out
 }
 

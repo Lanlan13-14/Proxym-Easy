@@ -17,14 +17,20 @@ pub enum DnsError {
     #[error("invalid DoH URL: {0}")]
     Url(String),
     #[error("DNS lookup failed for {name}: {source}")]
-    Lookup { name: String, #[source] source: ResolveFailure },
+    Lookup {
+        name: String,
+        #[source]
+        source: ResolveFailure,
+    },
 }
 
 #[derive(Debug)]
 pub struct ResolveFailure(pub String);
 
 impl std::fmt::Display for ResolveFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(formatter) }
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
 }
 impl std::error::Error for ResolveFailure {}
 
@@ -43,7 +49,9 @@ impl DnsClient {
     pub async fn new(config: &DnsConfig) -> Result<Self, DnsError> {
         let parsed = Url::parse(&config.doh).map_err(|e| DnsError::Url(e.to_string()))?;
         if parsed.scheme() != "https" || parsed.host_str().is_none() {
-            return Err(DnsError::Url("DoH URL must be https and include a host".into()));
+            return Err(DnsError::Url(
+                "DoH URL must be https and include a host".into(),
+            ));
         }
         let mut opts = ResolverOpts::default();
         opts.timeout = Duration::from_millis(config.timeout_ms.max(100));
@@ -54,7 +62,12 @@ impl DnsClient {
         let group = if bootstrap.is_empty() {
             NameServerConfigGroup::from_ips_clear(&[], parsed.port().unwrap_or(443), true)
         } else {
-            NameServerConfigGroup::from_ips_https(&bootstrap, parsed.port().unwrap_or(443), parsed.host_str().unwrap().into(), true)
+            NameServerConfigGroup::from_ips_https(
+                &bootstrap,
+                parsed.port().unwrap_or(443),
+                parsed.host_str().unwrap().into(),
+                true,
+            )
         };
         if group.is_empty() {
             resolver_config.add_name_server(hickory_resolver::config::NameServerConfig::new(
@@ -67,30 +80,51 @@ impl DnsClient {
                 resolver_config.add_name_server(server);
             }
         }
-        let builder = Resolver::builder_with_config(resolver_config, TokioConnectionProvider::default());
+        let builder =
+            Resolver::builder_with_config(resolver_config, TokioConnectionProvider::default());
         let resolver = builder.with_options(opts).build();
-        Ok(Self { resolver, cache: Mutex::new(HashMap::new()), ttl: Duration::from_secs(config.cache_ttl_seconds) })
+        Ok(Self {
+            resolver,
+            cache: Mutex::new(HashMap::new()),
+            ttl: Duration::from_secs(config.cache_ttl_seconds),
+        })
     }
 
     pub async fn resolve(&self, name: &str) -> Result<Vec<IpAddr>, DnsError> {
         if let Ok(ip) = name.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        if let Some(cached) = self.cache.lock().unwrap().get(name).filter(|entry| entry.expires > Instant::now()) {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap()
+            .get(name)
+            .filter(|entry| entry.expires > Instant::now())
+        {
             return Ok(cached.addresses.clone());
         }
-        let lookup = self.resolver.lookup_ip(name).await.map_err(|source| DnsError::Lookup {
-            name: name.to_owned(),
-            source: ResolveFailure(format!("{source}")),
-        })?;
+        let lookup = self
+            .resolver
+            .lookup_ip(name)
+            .await
+            .map_err(|source| DnsError::Lookup {
+                name: name.to_owned(),
+                source: ResolveFailure(format!("{source}")),
+            })?;
         let addresses: Vec<IpAddr> = lookup.iter().collect();
         if addresses.is_empty() {
-            return Err(DnsError::Lookup { name: name.to_owned(), source: ResolveFailure(String::from("empty response")) });
+            return Err(DnsError::Lookup {
+                name: name.to_owned(),
+                source: ResolveFailure(String::from("empty response")),
+            });
         }
-        self.cache.lock().unwrap().insert(name.to_owned(), CacheEntry {
-            addresses: addresses.clone(),
-            expires: Instant::now() + self.ttl,
-        });
+        self.cache.lock().unwrap().insert(
+            name.to_owned(),
+            CacheEntry {
+                addresses: addresses.clone(),
+                expires: Instant::now() + self.ttl,
+            },
+        );
         Ok(addresses)
     }
 }
