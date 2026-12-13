@@ -1,11 +1,10 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
 use hickory_resolver::name_server::TokioConnectionProvider;
-use hickory_resolver::proto::xfer::Protocol;
 use hickory_resolver::{Resolver, TokioResolver};
 use thiserror::Error;
 use url::Url;
@@ -57,29 +56,30 @@ impl DnsClient {
         opts.timeout = Duration::from_millis(config.timeout_ms.max(100));
         opts.attempts = config.retries.max(1) as usize;
         opts.cache_size = 0;
-        let mut resolver_config = ResolverConfig::new();
         let bootstrap = bootstrap_ips(config);
-        let group = if bootstrap.is_empty() {
-            NameServerConfigGroup::from_ips_clear(&[], parsed.port().unwrap_or(443), true)
-        } else {
-            NameServerConfigGroup::from_ips_https(
-                &bootstrap,
-                parsed.port().unwrap_or(443),
-                parsed.host_str().unwrap().into(),
-                true,
-            )
-        };
-        if group.is_empty() {
-            resolver_config.add_name_server(hickory_resolver::config::NameServerConfig::new(
-                SocketAddr::from(([8, 8, 8, 8], parsed.port().unwrap_or(443))),
-                Protocol::Https,
+        let name_servers = NameServerConfigGroup::from_ips_https(
+            &bootstrap,
+            parsed.port().unwrap_or(443),
+            parsed.host_str().unwrap().into(),
+            true,
+        )
+        .into_iter()
+        .map(|mut server| {
+            server.http_endpoint = Some(format!(
+                "{}{}",
+                parsed.path(),
+                parsed
+                    .query()
+                    .map(|query| format!("?{query}"))
+                    .unwrap_or_default()
             ));
-        } else {
-            let servers = group.iter().cloned().collect::<Vec<_>>();
-            for server in servers {
-                resolver_config.add_name_server(server);
-            }
+            server
+        })
+        .collect::<Vec<_>>();
+        if name_servers.is_empty() {
+            return Err(DnsError::Url("no valid DoH bootstrap IP addresses".into()));
         }
+        let resolver_config = ResolverConfig::from_parts(None, Vec::new(), name_servers);
         let builder =
             Resolver::builder_with_config(resolver_config, TokioConnectionProvider::default());
         let resolver = builder.with_options(opts).build();
@@ -94,14 +94,14 @@ impl DnsClient {
         if let Ok(ip) = name.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        if let Some(cached) = self
-            .cache
-            .lock()
-            .unwrap()
-            .get(name)
-            .filter(|entry| entry.expires > Instant::now())
+        let key = name.trim_end_matches('.').to_ascii_lowercase();
         {
-            return Ok(cached.addresses.clone());
+            let now = Instant::now();
+            let mut cache = self.cache.lock().unwrap();
+            cache.retain(|_, entry| entry.expires > now);
+            if let Some(cached) = cache.get(&key) {
+                return Ok(cached.addresses.clone());
+            }
         }
         let lookup = self
             .resolver
@@ -119,7 +119,7 @@ impl DnsClient {
             });
         }
         self.cache.lock().unwrap().insert(
-            name.to_owned(),
+            key,
             CacheEntry {
                 addresses: addresses.clone(),
                 expires: Instant::now() + self.ttl,

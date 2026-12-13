@@ -1,10 +1,17 @@
 pub mod blake3_raw;
 pub mod config;
 pub mod dns;
+pub mod dns_server;
+pub mod hysteria2;
+pub mod protocol_runtime;
 pub mod router;
+pub mod rule_set;
+pub mod rule_sources;
+pub mod shadowsocks;
 pub mod socks5;
 pub mod tui;
 pub mod vless_enc;
+pub mod vless_ws;
 
 pub use config::Config;
 
@@ -13,6 +20,7 @@ use crate::dns::DnsClient;
 use crate::router::{Destination, Router};
 use crate::socks5::{SocksCredential, SocksRequest, UDP_ASSOCIATE};
 use crate::vless_enc::{ClientInstance, ServerInstance, Session, VlessRequest, COMMAND_TCP};
+use rand::RngCore;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,6 +37,12 @@ async fn serve_inbound(
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match inbound {
+        Inbound::Shadowsocks(inbound) => {
+            protocol_runtime::serve_shadowsocks(inbound, config, dns, router, shutdown).await?
+        }
+        Inbound::Hysteria2(inbound) => {
+            protocol_runtime::serve_hysteria2(inbound, config, dns, router, shutdown).await?
+        }
         Inbound::Socks(inbound) => {
             let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port)).await?;
             info!(tag = %inbound.tag, local = %listener.local_addr()?, "SOCKS5 inbound listening");
@@ -63,6 +77,16 @@ async fn serve_inbound(
             let spec = vless_enc::parse_encryption(&inbound.decryption, false)?;
             let server = Arc::new(ServerInstance::new(&spec)?);
             let uuid = vless_enc::parse_uuid(&inbound.uuid)?;
+            let websocket_path = match inbound.network.as_str() {
+                "tcp" => None,
+                "ws" => Some(
+                    inbound
+                        .ws_path
+                        .clone()
+                        .ok_or("VLESS WebSocket path is required")?,
+                ),
+                _ => return Err("unsupported VLESS transport".into()),
+            };
             let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port)).await?;
             info!(tag = %inbound.tag, local = %listener.local_addr()?, "VLESS ENC inbound listening");
             loop {
@@ -75,8 +99,18 @@ async fn serve_inbound(
                         let router = router.clone();
                         let config = Arc::clone(&config);
                         let tag = inbound.tag.clone();
+                        let websocket_path = websocket_path.clone();
                         tokio::spawn(async move {
-                            if let Err(error) = handle_vless(stream, peer, tag, uuid, server, dns, router, config).await {
+                            let result = async {
+                                if let Some(path) = websocket_path.as_deref() {
+                                    let stream = vless_ws::WsStream::server_accept(stream, path).await?;
+                                    handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
+                                } else {
+                                    handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
+                                }
+                            }
+                            .await;
+                            if let Err(error) = result {
                                 warn!(%error, "VLESS ENC connection closed");
                             }
                         });
@@ -126,9 +160,14 @@ async fn handle_socks(
     Ok(())
 }
 
+enum VlessTransport {
+    Tcp(TcpStream),
+    Ws(vless_ws::WsStream<TcpStream>),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn handle_vless(
-    mut client: TcpStream,
+async fn handle_vless<S>(
+    mut client: S,
     _peer: SocketAddr,
     inbound: String,
     expected_uuid: [u8; 16],
@@ -136,7 +175,10 @@ async fn handle_vless(
     dns: Arc<DnsClient>,
     router: Router,
     _config: Arc<Config>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut session = server
         .handshake(&mut client)
         .await
@@ -193,22 +235,29 @@ async fn handle_vless(
     .await
 }
 
-async fn relay_vless_xudp(
-    mut client: TcpStream,
+async fn relay_vless_xudp<S>(
+    mut client: S,
     mut session: Session,
     request: VlessRequest,
     initial: Vec<u8>,
     remote: RemoteLink,
     dns: &DnsClient,
     outbound: &Outbound,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     match (outbound, remote) {
         (outbound, remote @ RemoteLink::Socks { .. }) => {
             let _ = outbound;
-            relay_vless_to_socks_udp(client, session, request, initial, remote).await
+            relay_vless_to_socks_udp::<S>(client, session, request, initial, remote).await
         }
         (_, RemoteLink::Udp(socket)) => {
             relay_vless_direct_udp(client, session, request, initial, socket).await
+        }
+        (_, remote @ (RemoteLink::ShadowsocksUdp { .. } | RemoteLink::Hysteria2Udp { .. })) => {
+            let _ = (dns, outbound);
+            relay_vless_framed_udp(client, session, initial, remote).await
         }
         (
             Outbound::VlessEnc(upstream),
@@ -218,43 +267,55 @@ async fn relay_vless_xudp(
             },
         ) => {
             let request_id = vless_enc::parse_uuid(&upstream.uuid)?;
-            remote_session
-                .write_record(
-                    &mut stream,
-                    &vless_enc::VlessRequest::udp(request_id, &request.address, request.port)
-                        .encode(),
-                )
-                .await?;
-            if remote_session
-                .read_record(&mut stream)
-                .await?
-                .first()
-                .copied()
-                .unwrap_or(1)
-                != 0
-            {
+            let encoded =
+                vless_enc::VlessRequest::udp(request_id, &request.address, request.port).encode();
+            let accepted = match &mut stream {
+                VlessTransport::Tcp(stream) => {
+                    remote_session.write_record(stream, &encoded).await?;
+                    remote_session.read_record(stream).await?
+                }
+                VlessTransport::Ws(stream) => {
+                    remote_session.write_record(stream, &encoded).await?;
+                    remote_session.read_record(stream).await?
+                }
+            };
+            if accepted.first().copied().unwrap_or(1) != 0 {
                 return Err("VLESS UDP response rejected".into());
             }
             let mut pending = initial;
             loop {
                 while !pending.is_empty() {
                     let (payload, consumed) = vless_enc::decode_xudp_packet(&pending)?;
-                    remote_session
-                        .write_record(&mut stream, &vless_enc::encode_xudp_packet(&payload)?)
-                        .await?;
+                    let encoded = vless_enc::encode_xudp_packet(&payload)?;
+                    match &mut stream {
+                        VlessTransport::Tcp(stream) => {
+                            remote_session.write_record(stream, &encoded).await?
+                        }
+                        VlessTransport::Ws(stream) => {
+                            remote_session.write_record(stream, &encoded).await?
+                        }
+                    }
                     pending.drain(..consumed);
                 }
-                tokio::select! {
-                    record = session.read_record(&mut client) => pending = record?,
-                    response = remote_session.read_record(&mut stream) => {
-                        let response = response?;
-                        let (payload, consumed) = vless_enc::decode_xudp_packet(&response)?;
-                        if consumed != response.len() {
-                            return Err("upstream XUDP response has an incomplete frame".into());
-                        }
-                        session.write_record(&mut client, &vless_enc::encode_xudp_packet(&payload)?).await?;
+                let response = tokio::select! {
+                    record = session.read_record(&mut client) => {
+                        pending = record?;
+                        continue;
                     }
+                    response = async {
+                        match &mut stream {
+                            VlessTransport::Tcp(stream) => remote_session.read_record(stream).await,
+                            VlessTransport::Ws(stream) => remote_session.read_record(stream).await,
+                        }
+                    } => response?,
+                };
+                let (payload, consumed) = vless_enc::decode_xudp_packet(&response)?;
+                if consumed != response.len() {
+                    return Err("upstream XUDP response has an incomplete frame".into());
                 }
+                session
+                    .write_record(&mut client, &vless_enc::encode_xudp_packet(&payload)?)
+                    .await?;
             }
         }
         _ => {
@@ -265,7 +326,7 @@ async fn relay_vless_xudp(
 }
 
 #[allow(clippy::large_enum_variant)]
-enum RemoteLink {
+pub(crate) enum RemoteLink {
     Plain(TcpStream),
     Udp(UdpSocket),
     Socks {
@@ -273,13 +334,65 @@ enum RemoteLink {
         _relay: TcpStream,
         peer: SocketAddr,
     },
-    Encrypted {
+    Shadowsocks {
         stream: TcpStream,
+        codec: shadowsocks::TcpClientCodec,
+    },
+    ShadowsocksUdp {
+        socket: UdpSocket,
+        cipher: shadowsocks::UdpCipher,
+        host: String,
+        port: u16,
+        salt_len: usize,
+    },
+    Hysteria2(hysteria2::TcpStream),
+    Hysteria2Udp {
+        association: hysteria2::UdpAssociation,
+        host: String,
+        port: u16,
+    },
+    Encrypted {
+        stream: VlessTransport,
         session: Session,
     },
 }
 
 impl RemoteLink {
+    pub(crate) fn shadowsocks(stream: TcpStream, codec: shadowsocks::TcpClientCodec) -> Self {
+        Self::Shadowsocks { stream, codec }
+    }
+
+    pub(crate) fn shadowsocks_udp(
+        socket: UdpSocket,
+        cipher: shadowsocks::UdpCipher,
+        host: String,
+        port: u16,
+        salt_len: usize,
+    ) -> Self {
+        Self::ShadowsocksUdp {
+            socket,
+            cipher,
+            host,
+            port,
+            salt_len,
+        }
+    }
+
+    pub(crate) fn hysteria2(stream: hysteria2::TcpStream) -> Self {
+        Self::Hysteria2(stream)
+    }
+
+    pub(crate) fn hysteria2_udp(
+        association: hysteria2::UdpAssociation,
+        host: String,
+        port: u16,
+    ) -> Self {
+        Self::Hysteria2Udp {
+            association,
+            host,
+            port,
+        }
+    }
     async fn write(
         &mut self,
         bytes: &[u8],
@@ -289,7 +402,44 @@ impl RemoteLink {
             Self::Udp(_) | Self::Socks { .. } => {
                 return Err("TCP bytes cannot be written to a UDP outbound".into())
             }
-            Self::Encrypted { stream, session } => session.write_record(stream, bytes).await?,
+            Self::Encrypted { stream, session } => match stream {
+                VlessTransport::Tcp(stream) => session.write_record(stream, bytes).await?,
+                VlessTransport::Ws(stream) => session.write_record(stream, bytes).await?,
+            },
+            Self::Shadowsocks { stream, codec } => {
+                stream.write_all(&codec.encode(bytes)?).await?;
+            }
+            Self::Hysteria2(stream) => stream.write_all(bytes).await?,
+            Self::ShadowsocksUdp {
+                socket,
+                cipher,
+                host,
+                port,
+                salt_len,
+            } => {
+                let mut salt = vec![0u8; *salt_len];
+                let mut nonce = [0u8; 24];
+                rand::thread_rng().fill_bytes(&mut salt);
+                rand::thread_rng().fill_bytes(&mut nonce);
+                let packet = cipher.encrypt_request(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|time| time.as_secs())
+                        .unwrap_or(0),
+                    host,
+                    *port,
+                    &[],
+                    bytes,
+                    &salt,
+                    &nonce,
+                )?;
+                socket.send(&packet).await?;
+            }
+            Self::Hysteria2Udp {
+                association,
+                host,
+                port,
+            } => association.send_to(host, *port, bytes).await?,
         }
         Ok(())
     }
@@ -302,8 +452,33 @@ impl RemoteLink {
                 return Err("TCP bytes cannot be read from a UDP outbound".into())
             }
             Self::Encrypted { stream, session } => {
-                let record = session.read_record(stream).await?;
+                let record = match stream {
+                    VlessTransport::Tcp(stream) => session.read_record(stream).await?,
+                    VlessTransport::Ws(stream) => session.read_record(stream).await?,
+                };
                 return Ok((!record.is_empty()).then_some(record));
+            }
+            Self::Shadowsocks { stream, codec } => {
+                let mut encrypted = vec![0u8; 16 * 1024];
+                let read = stream.read(&mut encrypted).await?;
+                if read == 0 {
+                    return Ok(None);
+                }
+                let plain = codec.decode(&encrypted[..read])?;
+                return Ok((!plain.is_empty()).then_some(plain));
+            }
+            Self::Hysteria2(stream) => stream.read(&mut buffer).await?,
+            Self::ShadowsocksUdp { socket, cipher, .. } => {
+                let size = socket.recv(&mut buffer).await?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|time| time.as_secs())
+                    .unwrap_or(0);
+                let message = cipher.decrypt(&buffer[..size], false, now)?;
+                return Ok(Some(message.payload));
+            }
+            Self::Hysteria2Udp { association, .. } => {
+                return Ok(Some(association.recv().await?.data))
             }
         };
         Ok((read > 0).then(|| {
@@ -313,13 +488,43 @@ impl RemoteLink {
     }
 }
 
-async fn relay_vless_direct_udp(
-    mut client: TcpStream,
+async fn relay_vless_framed_udp<S>(
+    mut client: S,
+    mut session: Session,
+    mut pending: Vec<u8>,
+    mut remote: RemoteLink,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        while !pending.is_empty() {
+            let (payload, consumed) = vless_enc::decode_xudp_packet(&pending)?;
+            remote.write(&payload).await?;
+            pending.drain(..consumed);
+        }
+        tokio::select! {
+            record = session.read_record(&mut client) => pending = record?,
+            incoming = remote.read() => {
+                let Some(payload) = incoming? else { continue };
+                session
+                    .write_record(&mut client, &vless_enc::encode_xudp_packet(&payload)?)
+                    .await?;
+            }
+        }
+    }
+}
+
+async fn relay_vless_direct_udp<S>(
+    mut client: S,
     mut session: Session,
     _request: VlessRequest,
     mut pending: Vec<u8>,
     socket: UdpSocket,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut response = vec![0u8; 65_535];
     loop {
         while !pending.is_empty() {
@@ -334,7 +539,7 @@ async fn relay_vless_direct_udp(
     }
 }
 
-async fn open_udp_outbound(
+pub(crate) async fn open_udp_outbound_public(
     outbound: &Outbound,
     destination: &Destination,
     dns: &DnsClient,
@@ -364,10 +569,16 @@ async fn open_udp_outbound(
             let (stream, session) = connect_vless_session(remote, dns).await?;
             Ok(RemoteLink::Encrypted { stream, session })
         }
+        Outbound::Shadowsocks(remote) => {
+            protocol_runtime::connect_shadowsocks_udp(remote, destination, dns).await
+        }
+        Outbound::Hysteria2(remote) => {
+            protocol_runtime::connect_hysteria2_udp(remote, destination, dns).await
+        }
     }
 }
 
-async fn open_outbound(
+pub(crate) async fn open_outbound_public(
     outbound: &Outbound,
     destination: &Destination,
     dns: &DnsClient,
@@ -378,6 +589,12 @@ async fn open_outbound(
         Outbound::VlessEnc(remote) => {
             let (stream, session) = connect_vless(remote, destination, dns).await?;
             Ok(RemoteLink::Encrypted { stream, session })
+        }
+        Outbound::Shadowsocks(remote) => {
+            protocol_runtime::connect_shadowsocks(remote, destination, dns).await
+        }
+        Outbound::Hysteria2(remote) => {
+            protocol_runtime::connect_hysteria2(remote, destination, dns).await
         }
     }
 }
@@ -451,13 +668,16 @@ async fn connect_socks_udp(
     })
 }
 
-async fn relay_vless_to_socks_udp(
-    mut client: TcpStream,
+async fn relay_vless_to_socks_udp<S>(
+    mut client: S,
     mut session: Session,
     request: VlessRequest,
     mut pending: Vec<u8>,
     mut remote: RemoteLink,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     loop {
         while !pending.is_empty() {
             let (payload, consumed) = vless_enc::decode_xudp_packet(&pending)?;
@@ -497,70 +717,84 @@ async fn read_socks_udp(
     Ok(Some((host, port, payload)))
 }
 
-async fn connect_vless_session(
+async fn connect_vless_transport(
     outbound: &crate::config::VlessEncOutbound,
     dns: &DnsClient,
-) -> Result<(TcpStream, Session), Box<dyn std::error::Error + Send + Sync>> {
-    let spec = vless_enc::parse_encryption(&outbound.encryption, true)?;
-    let instance = ClientInstance::new(&spec)?;
+) -> Result<VlessTransport, Box<dyn std::error::Error + Send + Sync>> {
     let addresses = dns.resolve(&outbound.address).await?;
     let mut last: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     for address in addresses {
-        let mut stream = match TcpStream::connect((address, outbound.port)).await {
+        let stream = match TcpStream::connect((address, outbound.port)).await {
             Ok(stream) => stream,
             Err(error) => {
                 last = Some(error.into());
                 continue;
             }
         };
-        match instance.handshake(&mut stream).await {
-            Ok(session) => return Ok((stream, session)),
-            Err(error) => last = Some(error.into()),
+        match outbound.network.as_str() {
+            "tcp" => return Ok(VlessTransport::Tcp(stream)),
+            "ws" => {
+                let path = outbound
+                    .ws_path
+                    .as_deref()
+                    .ok_or("VLESS WebSocket path is required")?;
+                match vless_ws::WsStream::client_connect(stream, path, &outbound.address).await {
+                    Ok(stream) => return Ok(VlessTransport::Ws(stream)),
+                    Err(error) => last = Some(error.into()),
+                }
+            }
+            _ => return Err("unsupported VLESS transport".into()),
         }
     }
     Err(last.unwrap_or_else(|| "VLESS outbound connection failed".into()))
+}
+
+async fn connect_vless_session(
+    outbound: &crate::config::VlessEncOutbound,
+    dns: &DnsClient,
+) -> Result<(VlessTransport, Session), Box<dyn std::error::Error + Send + Sync>> {
+    let spec = vless_enc::parse_encryption(&outbound.encryption, true)?;
+    let instance = ClientInstance::new(&spec)?;
+    match connect_vless_transport(outbound, dns).await? {
+        VlessTransport::Tcp(mut stream) => {
+            let session = instance.handshake(&mut stream).await?;
+            Ok((VlessTransport::Tcp(stream), session))
+        }
+        VlessTransport::Ws(mut stream) => {
+            let session = instance.handshake(&mut stream).await?;
+            Ok((VlessTransport::Ws(stream), session))
+        }
+    }
 }
 
 async fn connect_vless(
     outbound: &crate::config::VlessEncOutbound,
     destination: &Destination,
     dns: &DnsClient,
-) -> Result<(TcpStream, Session), Box<dyn std::error::Error + Send + Sync>> {
-    let spec = vless_enc::parse_encryption(&outbound.encryption, true)?;
-    let instance = ClientInstance::new(&spec)?;
+) -> Result<(VlessTransport, Session), Box<dyn std::error::Error + Send + Sync>> {
     let uuid = vless_enc::parse_uuid(&outbound.uuid)?;
-    let addresses = dns.resolve(&outbound.address).await?;
-    let mut last: Option<Box<dyn std::error::Error + Send + Sync>> = None;
-    for address in addresses {
-        let mut stream = match TcpStream::connect((address, outbound.port)).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                last = Some(error.into());
-                continue;
-            }
-        };
-        match instance.handshake(&mut stream).await {
-            Ok(mut session) => {
-                session
-                    .write_record(
-                        &mut stream,
-                        &VlessRequest::tcp(uuid, &destination.host, destination.port).encode(),
-                    )
-                    .await?;
-                let response = session.read_record(&mut stream).await?;
-                vless_enc::decode_response(&response)?;
-                return Ok((stream, session));
-            }
-            Err(error) => last = Some(error.into()),
+    let (mut stream, mut session) = connect_vless_session(outbound, dns).await?;
+    let request = VlessRequest::tcp(uuid, &destination.host, destination.port).encode();
+    match &mut stream {
+        VlessTransport::Tcp(stream) => {
+            session.write_record(stream, &request).await?;
+            vless_enc::decode_response(&session.read_record(stream).await?)?;
+        }
+        VlessTransport::Ws(stream) => {
+            session.write_record(stream, &request).await?;
+            vless_enc::decode_response(&session.read_record(stream).await?)?;
         }
     }
-    Err(last.unwrap_or_else(|| "VLESS outbound connection failed".into()))
+    Ok((stream, session))
 }
 
-async fn relay(
-    mut local: ClientSide,
+async fn relay<S>(
+    mut local: ClientSide<S>,
     mut remote: RemoteLink,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         tokio::select! {
@@ -580,12 +814,12 @@ async fn relay(
 }
 
 #[allow(clippy::large_enum_variant)]
-enum ClientSide {
+enum ClientSide<S> {
     Plain(TcpStream),
-    Encrypted { stream: TcpStream, session: Session },
+    Encrypted { stream: S, session: Session },
 }
 
-impl ClientSide {
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> ClientSide<S> {
     async fn read(
         &mut self,
         buffer: &mut [u8],
@@ -642,6 +876,8 @@ async fn udp_associate(
                         Outbound::Direct(_) => relay_udp_direct(Arc::clone(&socket), from, &dns, &host, port, &payload, &mut upstream).await?,
                         Outbound::Socks(remote) => relay_udp_socks(&socket, from, remote, &dns, &host, port, &payload).await?,
                         Outbound::VlessEnc(remote) => relay_udp_xudp(&socket, from, remote, &dns, &host, port, &payload).await?,
+                        Outbound::Shadowsocks(remote) => protocol_runtime::relay_udp_shadowsocks(&socket, from, remote, &dns, &host, port, &payload).await?,
+                        Outbound::Hysteria2(remote) => protocol_runtime::relay_udp_hysteria2(&socket, from, remote, &dns, &host, port, &payload).await?,
                     }
                 }
             }
@@ -731,15 +967,25 @@ async fn relay_udp_xudp(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut stream, mut session) = connect_vless_session(remote, dns).await?;
     let request = vless_enc::VlessRequest::udp(vless_enc::parse_uuid(&remote.uuid)?, host, port);
-    session.write_record(&mut stream, &request.encode()).await?;
-    session
-        .write_record(&mut stream, &vless_enc::encode_xudp_packet(payload)?)
-        .await?;
-    let response = session.read_record(&mut stream).await?;
-    if response.first().copied().unwrap_or(1) != 0 {
+    let encoded_payload = vless_enc::encode_xudp_packet(payload)?;
+    let response = match &mut stream {
+        VlessTransport::Tcp(stream) => {
+            session.write_record(stream, &request.encode()).await?;
+            session.write_record(stream, &encoded_payload).await?;
+            let response = session.read_record(stream).await?;
+            (response, session.read_record(stream).await?)
+        }
+        VlessTransport::Ws(stream) => {
+            session.write_record(stream, &request.encode()).await?;
+            session.write_record(stream, &encoded_payload).await?;
+            let response = session.read_record(stream).await?;
+            (response, session.read_record(stream).await?)
+        }
+    };
+    if response.0.first().copied().unwrap_or(1) != 0 {
         return Err("VLESS UDP response rejected".into());
     }
-    let mut incoming = session.read_record(&mut stream).await?;
+    let mut incoming = response.1;
     while !incoming.is_empty() {
         let (data, consumed) = vless_enc::decode_xudp_packet(&incoming)?;
         socket
@@ -752,9 +998,120 @@ async fn relay_udp_xudp(
 
 pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let dns = Arc::new(DnsClient::new(&config.dns).await?);
-    let router = Router::new(Arc::new(config.clone()));
+    let rule_sets = crate::rule_sources::fetch::load_configured(&config.routing.rule_sets)?;
+    let router = Router::with_rule_sets(Arc::new(config.clone()), rule_sets);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();
+    if config
+        .routing
+        .rule_sets
+        .iter()
+        .any(|source| source.interval_seconds > 0)
+    {
+        let refresh_interval = config
+            .routing
+            .rule_sets
+            .iter()
+            .filter(|source| source.interval_seconds > 0)
+            .map(|source| source.interval_seconds)
+            .min()
+            .unwrap_or(60);
+        let sources = config.routing.rule_sets.clone();
+        let refresh_router = router.clone();
+        let mut refresh_shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = refresh_shutdown.changed() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(refresh_interval)) => {
+                        let sources = sources.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::rule_sources::fetch::load_configured(&sources)
+                        })
+                        .await
+                        {
+                            Ok(Ok(sets)) => refresh_router.replace_rule_sets(sets),
+                            Ok(Err(error)) => tracing::warn!(%error, "rule set refresh failed"),
+                            Err(error) => tracing::warn!(%error, "rule set refresh task failed"),
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(server) = &config.dns.server {
+        let mut routes = Vec::with_capacity(server.routes.len());
+        for route in &server.routes {
+            let mut resolver_options = hickory_resolver::config::ResolverOpts::default();
+            resolver_options.timeout = std::time::Duration::from_millis(route.timeout_ms);
+            resolver_options.attempts = usize::from(route.retries);
+            let bootstrap = route
+                .bootstrap
+                .iter()
+                .map(|ip| ip.parse::<std::net::IpAddr>())
+                .collect::<Result<Vec<_>, _>>()?;
+            let parsed = url::Url::parse(&route.doh)?;
+            let host = parsed
+                .host_str()
+                .ok_or("DNS route DoH URL is missing a host")?;
+            let servers = hickory_resolver::config::NameServerConfigGroup::from_ips_https(
+                &bootstrap,
+                parsed.port().unwrap_or(443),
+                host.to_owned(),
+                true,
+            )
+            .into_inner()
+            .into_iter()
+            .map(|mut server| {
+                server.http_endpoint = Some(format!(
+                    "{}{}",
+                    parsed.path(),
+                    parsed
+                        .query()
+                        .map(|query| format!("?{query}"))
+                        .unwrap_or_default()
+                ));
+                server
+            })
+            .collect::<Vec<_>>();
+            if servers.is_empty() {
+                return Err(format!(
+                    "DNS route {} has no valid bootstrap IP addresses",
+                    route.doh
+                )
+                .into());
+            }
+            let resolver_config =
+                hickory_resolver::config::ResolverConfig::from_parts(None, Vec::new(), servers);
+            let resolver = hickory_resolver::Resolver::builder_with_config(
+                resolver_config,
+                hickory_resolver::name_server::TokioConnectionProvider::default(),
+            )
+            .with_options(resolver_options)
+            .build();
+            routes.push(dns_server::DnsRoute {
+                qtypes: route.qtypes.clone(),
+                upstream: Arc::new(resolver),
+            });
+        }
+        let routes = Arc::new(routes);
+        let listen: SocketAddr = server.listen.parse()?;
+        let mut udp_shutdown = shutdown_rx.clone();
+        let udp_routes = Arc::clone(&routes);
+        tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                result = dns_server::serve_udp(listen, udp_routes) => result.map_err(|e| e.to_string()),
+                _ = udp_shutdown.changed() => Ok(()),
+            }
+        }));
+        let mut tcp_shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                result = dns_server::serve_tcp(listen, routes) => result.map_err(|e| e.to_string()),
+                _ = tcp_shutdown.changed() => Ok(()),
+            }
+        }));
+    }
     for inbound in config.inbounds.clone() {
         let dns = Arc::clone(&dns);
         let router = router.clone();

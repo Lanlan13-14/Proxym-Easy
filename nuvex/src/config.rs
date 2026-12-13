@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::shadowsocks;
 use crate::vless_enc::{self, EncError};
 
 #[derive(Debug, Error)]
@@ -73,6 +74,34 @@ pub struct DnsConfig {
     pub retries: u8,
     #[serde(default = "default_cache_ttl")]
     pub cache_ttl_seconds: u64,
+    /// Optional recursive DNS listener; absent means no DNS server overhead.
+    #[serde(default)]
+    pub server: Option<DnsServerConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsServerConfig {
+    #[serde(default = "default_dns_listen")]
+    pub listen: String,
+    #[serde(default)]
+    pub routes: Vec<DnsServerRoute>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsServerRoute {
+    /// Numeric DNS QTYPE values; omitted matches all types.
+    #[serde(default)]
+    pub qtypes: Option<Vec<u16>>,
+    /// HTTPS DoH endpoint used for this route.
+    pub doh: String,
+    #[serde(default)]
+    pub bootstrap: Vec<String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_retries")]
+    pub retries: u8,
 }
 
 impl Default for DnsConfig {
@@ -83,6 +112,7 @@ impl Default for DnsConfig {
             timeout_ms: default_timeout(),
             retries: default_retries(),
             cache_ttl_seconds: default_cache_ttl(),
+            server: None,
         }
     }
 }
@@ -92,6 +122,8 @@ impl Default for DnsConfig {
 pub enum Inbound {
     Socks(SocksInbound),
     VlessEnc(VlessEncInbound),
+    Shadowsocks(ShadowsocksInbound),
+    Hysteria2(Hysteria2Inbound),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -136,6 +168,9 @@ pub struct VlessEncInbound {
     pub remark: Option<String>,
     #[serde(default = "default_network")]
     pub network: String,
+    /// Required and path-absolute when `network` is `ws`; ignored for TCP only if absent.
+    #[serde(default)]
+    pub ws_path: Option<String>,
     pub outbound: String,
 }
 
@@ -145,6 +180,8 @@ pub enum Outbound {
     Direct(DirectOutbound),
     Socks(SocksOutbound),
     VlessEnc(VlessEncOutbound),
+    Shadowsocks(ShadowsocksOutbound),
+    Hysteria2(Hysteria2Outbound),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -169,6 +206,50 @@ pub struct SocksOutbound {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct ShadowsocksInbound {
+    pub tag: String,
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    pub port: u16,
+    pub method: String,
+    pub password: String,
+    pub outbound: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2Inbound {
+    pub tag: String,
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    pub port: u16,
+    pub password: String,
+    /// Path to the PEM certificate file.
+    pub certificate: String,
+    /// Path to the PEM private key file.
+    pub private_key: String,
+    pub outbound: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowsocksOutbound {
+    pub tag: String,
+    pub address: String,
+    pub port: u16,
+    pub method: String,
+    pub password: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2Outbound {
+    pub tag: String,
+    pub address: String,
+    pub port: u16,
+    pub password: String,
+    pub server_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VlessEncOutbound {
     pub tag: String,
     pub address: String,
@@ -177,11 +258,16 @@ pub struct VlessEncOutbound {
     pub encryption: String,
     #[serde(default = "default_network")]
     pub network: String,
+    /// Required and path-absolute when `network` is `ws`.
+    #[serde(default)]
+    pub ws_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Routing {
+    #[serde(default)]
+    pub rule_sets: Vec<crate::rule_sources::RuleSourceConfig>,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }
@@ -197,6 +283,8 @@ pub struct Rule {
     pub ip: Vec<String>,
     #[serde(default)]
     pub port: Vec<u16>,
+    #[serde(default)]
+    pub rule_set: Vec<String>,
     pub outbound: String,
 }
 
@@ -224,6 +312,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.runtime.worker_threads == Some(0) {
+            return Err(ConfigError::Invalid(
+                "runtime.worker_threads must be at least 1".into(),
+            ));
+        }
         if self.inbounds.is_empty() {
             return Err(ConfigError::Invalid(
                 "at least one inbound is required".into(),
@@ -236,23 +329,107 @@ impl Config {
         }
         let mut inbound_tags = Vec::new();
         for inbound in &self.inbounds {
-            let (tag, outbound) = match inbound {
+            let (tag, listen, port, outbound) = match inbound {
                 Inbound::Socks(v) => {
                     check_auth(&v.authentication)?;
-                    (v.tag.as_str(), v.outbound.as_str())
+                    (
+                        v.tag.as_str(),
+                        v.listen.as_str(),
+                        v.port,
+                        v.outbound.as_str(),
+                    )
+                }
+                Inbound::Shadowsocks(v) => {
+                    let method = shadowsocks::Method::parse(&v.method)
+                        .map_err(|error| ConfigError::Invalid(error))?;
+                    if v.password.is_empty() {
+                        return Err(invalid(format!("{}: password is required", v.tag)));
+                    }
+                    if method.is_2022() {
+                        shadowsocks::parse_psk(ss2022_method(method)?, &v.password)
+                            .map_err(ConfigError::Invalid)?;
+                    }
+                    (
+                        v.tag.as_str(),
+                        v.listen.as_str(),
+                        v.port,
+                        v.outbound.as_str(),
+                    )
+                }
+                Inbound::Hysteria2(v) => {
+                    if v.password.is_empty() {
+                        return Err(invalid(format!("{}: password is required", v.tag)));
+                    }
+                    let cert = std::fs::read(&v.certificate).map_err(|error| {
+                        invalid(format!("{}: cannot read certificate: {error}", v.tag))
+                    })?;
+                    let key = std::fs::read(&v.private_key).map_err(|error| {
+                        invalid(format!("{}: cannot read private key: {error}", v.tag))
+                    })?;
+                    let certificates = rustls_pemfile::certs(&mut cert.as_slice())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| {
+                            invalid(format!("{}: invalid certificate PEM: {error}", v.tag))
+                        })?;
+                    let private_key =
+                        rustls_pemfile::private_key(&mut key.as_slice()).map_err(|error| {
+                            invalid(format!("{}: invalid private key PEM: {error}", v.tag))
+                        })?;
+                    if certificates.is_empty() || private_key.is_none() {
+                        return Err(invalid(format!(
+                            "{}: PEM must contain a certificate and supported private key",
+                            v.tag
+                        )));
+                    }
+                    (
+                        v.tag.as_str(),
+                        v.listen.as_str(),
+                        v.port,
+                        v.outbound.as_str(),
+                    )
                 }
                 Inbound::VlessEnc(v) => {
                     vless_enc::parse_uuid(&v.uuid).map_err(invalid)?;
                     vless_enc::parse_encryption(&v.decryption, false).map_err(invalid)?;
-                    if v.network != "tcp" {
-                        return Err(ConfigError::Invalid(format!(
-                            "{}: only tcp transport is implemented",
-                            v.tag
-                        )));
+                    match v.network.as_str() {
+                        "tcp" if v.ws_path.is_none() => {}
+                        "ws" if v
+                            .ws_path
+                            .as_deref()
+                            .is_some_and(|path| path.starts_with('/')) => {}
+                        "ws" => {
+                            return Err(invalid(format!(
+                                "{}: ws_path must start with / for WebSocket transport",
+                                v.tag
+                            )));
+                        }
+                        "tcp" => {
+                            return Err(invalid(format!(
+                                "{}: ws_path is only valid with network ws",
+                                v.tag
+                            )));
+                        }
+                        _ => {
+                            return Err(ConfigError::Invalid(format!(
+                                "{}: network must be tcp or ws",
+                                v.tag
+                            )));
+                        }
                     }
-                    (v.tag.as_str(), v.outbound.as_str())
+                    (
+                        v.tag.as_str(),
+                        v.listen.as_str(),
+                        v.port,
+                        v.outbound.as_str(),
+                    )
                 }
             };
+            validate_tag(tag)?;
+            if listen.is_empty() || listen.parse::<std::net::IpAddr>().is_err() || port == 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "{tag}: invalid listen IP address or port"
+                )));
+            }
             if !inbound_tags.contains(&tag) {
                 inbound_tags.push(tag);
             } else {
@@ -269,32 +446,118 @@ impl Config {
         let mut outbound_tags = Vec::new();
         for outbound in &self.outbounds {
             let tag = outbound.tag();
+            validate_tag(tag)?;
             if outbound_tags.contains(&tag) {
                 return Err(ConfigError::Invalid(format!(
                     "duplicate outbound tag: {tag}"
                 )));
             }
             outbound_tags.push(tag);
-            if let Outbound::Socks(v) = outbound {
-                if (!v.username.is_empty() || !v.password.is_empty())
-                    && (v.username.is_empty() || v.username.len() > 255 || v.password.len() > 255)
-                {
-                    return Err(ConfigError::Invalid(format!(
-                        "{tag}: SOCKS username/password length is invalid"
-                    )));
+            match outbound {
+                Outbound::Direct(_) => {}
+                Outbound::Socks(v) => {
+                    if v.address.is_empty() || v.port == 0 {
+                        return Err(ConfigError::Invalid(format!(
+                            "{tag}: invalid SOCKS endpoint"
+                        )));
+                    }
+                    if (!v.username.is_empty() || !v.password.is_empty())
+                        && (v.username.is_empty()
+                            || v.username.len() > 255
+                            || v.password.len() > 255)
+                    {
+                        return Err(ConfigError::Invalid(format!(
+                            "{tag}: SOCKS username/password length is invalid"
+                        )));
+                    }
                 }
-            }
-            if let Outbound::VlessEnc(v) = outbound {
-                vless_enc::parse_uuid(&v.uuid).map_err(invalid)?;
-                vless_enc::parse_encryption(&v.encryption, true).map_err(invalid)?;
-                if v.network != "tcp" {
-                    return Err(ConfigError::Invalid(format!(
-                        "{tag}: only tcp transport is implemented"
-                    )));
+                Outbound::Hysteria2(v) => {
+                    if v.password.is_empty()
+                        || v.address.is_empty()
+                        || v.server_name.is_empty()
+                        || v.server_name.parse::<std::net::IpAddr>().is_err()
+                            && !valid_dns_name(&v.server_name)
+                    {
+                        return Err(ConfigError::Invalid(format!(
+                            "{tag}: invalid Hysteria2 endpoint or password"
+                        )));
+                    }
+                }
+                Outbound::Shadowsocks(v) => {
+                    let method = shadowsocks::Method::parse(&v.method)
+                        .map_err(|error| ConfigError::Invalid(error))?;
+                    if v.address.is_empty() || v.port == 0 || v.password.is_empty() {
+                        return Err(ConfigError::Invalid(format!(
+                            "{tag}: invalid Shadowsocks endpoint or password"
+                        )));
+                    }
+                    if method.is_2022() {
+                        shadowsocks::parse_psk(ss2022_method(method)?, &v.password)
+                            .map_err(ConfigError::Invalid)?;
+                    }
+                }
+                Outbound::VlessEnc(v) => {
+                    vless_enc::parse_uuid(&v.uuid).map_err(invalid)?;
+                    vless_enc::parse_encryption(&v.encryption, true).map_err(invalid)?;
+                    if v.address.is_empty() || v.port == 0 {
+                        return Err(ConfigError::Invalid(format!(
+                            "{tag}: invalid VLESS ENC endpoint"
+                        )));
+                    }
+                    match v.network.as_str() {
+                        "tcp" if v.ws_path.is_none() => {}
+                        "ws" if v
+                            .ws_path
+                            .as_deref()
+                            .is_some_and(|path| path.starts_with('/')) => {}
+                        "ws" => {
+                            return Err(invalid(format!(
+                                "{tag}: ws_path must start with / for WebSocket transport"
+                            )));
+                        }
+                        "tcp" => {
+                            return Err(invalid(format!(
+                                "{tag}: ws_path is only valid with network ws"
+                            )));
+                        }
+                        _ => {
+                            return Err(ConfigError::Invalid(format!(
+                                "{tag}: network must be tcp or ws"
+                            )));
+                        }
+                    }
                 }
             }
         }
+        for source in &self.routing.rule_sets {
+            source
+                .validate()
+                .map_err(|error| ConfigError::Invalid(error.to_string()))?;
+        }
+        let source_names: Vec<&str> = self
+            .routing
+            .rule_sets
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
         for rule in &self.routing.rules {
+            if rule.inbound.is_empty()
+                && rule.domain.is_empty()
+                && rule.ip.is_empty()
+                && rule.port.is_empty()
+                && rule.rule_set.is_empty()
+            {
+                return Err(ConfigError::Invalid(
+                    "routing rule must contain at least one condition".into(),
+                ));
+            }
+            for name in &rule.rule_set {
+                if !source_names.contains(&name.as_str()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "routing rule set {name} does not exist"
+                    )));
+                }
+            }
             if !self
                 .outbounds
                 .iter()
@@ -304,6 +567,52 @@ impl Config {
                     "routing outbound {} does not exist",
                     rule.outbound
                 )));
+            }
+        }
+        if let Some(server) = &self.dns.server {
+            server
+                .listen
+                .parse::<std::net::SocketAddr>()
+                .map_err(|error| {
+                    ConfigError::Invalid(format!("invalid DNS server listen address: {error}"))
+                })?;
+            if server.routes.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "dns.server.routes must contain at least one route".into(),
+                ));
+            }
+            for route in &server.routes {
+                let parsed = url::Url::parse(&route.doh).map_err(|error| {
+                    ConfigError::Invalid(format!("invalid DNS route DoH URL: {error}"))
+                })?;
+                if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                    return Err(ConfigError::Invalid(
+                        "DNS route DoH URL must be HTTPS and include a host".into(),
+                    ));
+                }
+                let bootstrap = route
+                    .bootstrap
+                    .iter()
+                    .map(|ip| ip.parse::<std::net::IpAddr>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| {
+                        ConfigError::Invalid(format!("invalid DNS route bootstrap IP: {error}"))
+                    })?;
+                if bootstrap.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "DNS route bootstrap must contain at least one IP address".into(),
+                    ));
+                }
+                if route.qtypes.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(ConfigError::Invalid(
+                        "DNS route qtypes must be omitted or contain at least one type".into(),
+                    ));
+                }
+                if route.timeout_ms == 0 || route.retries == 0 {
+                    return Err(ConfigError::Invalid(
+                        "DNS route timeout_ms and retries must be non-zero".into(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -316,8 +625,42 @@ impl Outbound {
             Self::Direct(v) => &v.tag,
             Self::Socks(v) => &v.tag,
             Self::VlessEnc(v) => &v.tag,
+            Self::Shadowsocks(v) => &v.tag,
+            Self::Hysteria2(v) => &v.tag,
         }
     }
+}
+
+fn valid_dns_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn ss2022_method(method: shadowsocks::Method) -> Result<shadowsocks::Ss2022Method, ConfigError> {
+    match method {
+        shadowsocks::Method::Aes128Gcm2022 => Ok(shadowsocks::Ss2022Method::Aes128Gcm),
+        shadowsocks::Method::Aes256Gcm2022 => Ok(shadowsocks::Ss2022Method::Aes256Gcm),
+        shadowsocks::Method::Chacha20Poly1305_2022 => {
+            Ok(shadowsocks::Ss2022Method::Chacha20Poly1305)
+        }
+        _ => Err(ConfigError::Invalid("not a Shadowsocks 2022 method".into())),
+    }
+}
+
+fn validate_tag(tag: &str) -> Result<(), ConfigError> {
+    if tag.trim().is_empty() {
+        return Err(ConfigError::Invalid("tag must not be empty".into()));
+    }
+    Ok(())
 }
 
 fn check_auth(auth: &SocksAuth) -> Result<(), ConfigError> {
@@ -367,4 +710,7 @@ fn default_retries() -> u8 {
 }
 fn default_cache_ttl() -> u64 {
     300
+}
+fn default_dns_listen() -> String {
+    "127.0.0.1:53".into()
 }

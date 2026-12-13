@@ -5,12 +5,21 @@ log:
   level: info                 # error、warn、info、debug、trace
 
 dns:
-  # 仅供 Nuvex 本地解析目的地址（direct）和上游服务器地址；不是 DNS 入站服务。
+  # 本地主动解析和上游解析。只有显式配置 server 才会启动 DNS listener。
   doh: https://dns.google/dns-query
-  bootstrap: ["8.8.8.8", "1.1.1.1"]   # 解析 DoH 域名所用的引导地址
+  bootstrap: ["8.8.8.8", "1.1.1.1"]
   timeout_ms: 3000
   retries: 2
   cache_ttl_seconds: 300
+  # server 是可选项，省略时纯代理转换不启用 DNS 监听。
+  # server:
+  #   listen: 127.0.0.1:5353 # UDP 与 TCP 使用同一端口
+  #   routes:
+  #     - qtypes: [1, 28] # A、AAAA 由 Google DoH 处理
+  #       doh: https://dns.google/dns-query
+  #       bootstrap: [8.8.8.8, 8.8.4.4]
+  #     - doh: https://cloudflare-dns.com/dns-query # 未写 qtypes 的兜底路由
+  #       bootstrap: [1.1.1.1, 1.0.0.1]
 
 inbounds:
   # 本地 SOCKS5，按 routing 纯转换为 VLESS ENC 出站。

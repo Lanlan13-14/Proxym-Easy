@@ -1,6 +1,6 @@
 # Nuvex
 
-Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。
+Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。可选 DNS 服务端提供 UDP/TCP 监听并按 QTYPE 选择 DoH 上游；它仅在显式配置 `dns.server` 后启动。Shadowsocks 2017/2022、Hysteria2 和 VLESS ENC over WebSocket 已按各自官方报文接线，但还没有官方实现对端的互操作证据，未通过 CI 前不视为正式支持。Mihomo MRS 和 sing-box SRS 会保留逻辑表达式并拒绝不支持的谓词；规则 URL 会校验后发布缓存，刷新失败保留上一份。同样未经过远端 CI，不能当成已验收。
 
 安装后，在终端输入 **`nuvex-easy`**，即可进入统一管理界面。界面支持 **English、简体中文、繁体中文**，可完成安装、配置预览、ENC 入站生成与 URI 输出、配置编辑和校验、服务启动/停止/重启、状态、日志、升级与卸载。
 
@@ -117,8 +117,15 @@ dns:
   bootstrap: ["8.8.8.8", "1.1.1.1"]
   timeout_ms: 3000
   retries: 2
-  cache_ttl_seconds: 300
-inbounds:
+  # 可选 DNS 服务端规则。仅启用 server 后提供 UDP/TCP DNS。
+  server:
+    listen: 127.0.0.1:5353
+    routes:
+      - qtypes: [1, 28] # A / AAAA
+        doh: https://dns.google/dns-query
+        bootstrap: [8.8.8.8, 8.8.4.4]
+      - doh: https://cloudflare-dns.com/dns-query # 无 qtypes 时匹配其余所有类型
+        bootstrap: [1.1.1.1, 1.0.0.1]
   - protocol: socks
     tag: socks-to-vless
     listen: 127.0.0.1
@@ -147,12 +154,19 @@ routing:
 | 参数 | 含义 |
 |---|---|
 | `log.level` | 日志级别：`error`、`warn`、`info`、`debug`、`trace` |
-| `runtime.worker_threads` | 当前只反序列化，未接入 Tokio runtime 创建；修改它不会改变工作线程数。实际 runtime 由 `#[tokio::main]` 默认按 Tokio 配置创建 |
+| `runtime.worker_threads` | 可选正整数。设置后 `serve` 使用该数量的 Tokio worker；省略时用 Tokio 多线程 runtime 的默认数量。`0` 在配置校验时拒绝 |
 | `dns.doh` | DoH HTTPS URL；仅供 Nuvex 主动解析目的地址（direct）及上游代理服务器地址，不是本地 DNS listener。SOCKS/VLESS 代理出站会透传目标域名 |
 | `dns.bootstrap` | 解析 DoH 域名所用的 IP 地址；没有有效条目时使用内置默认引导地址 |
 | `dns.timeout_ms` | DoH 查询超时，最低按 100 毫秒处理 |
 | `dns.retries` | DoH resolver 尝试次数，最低按 1 次处理 |
-| `dns.cache_ttl_seconds` | Nuvex 解析 IP 缓存的固定有效期，秒；仅影响 `direct` 目标及上游代理服务器域名解析，不处理 DNS 查询数据报 |
+| `dns.cache_ttl_seconds` | Nuvex 本地主动 IP 解析缓存的固定有效期，不缓存 DNS listener 的 wire 响应 |
+| `dns.server` | 可选 DNS listener 配置；省略时不绑定 UDP/TCP 端口，不产生服务端开销 |
+| `dns.server.listen` | DNS listener 的 `IP:port`；同端口启动 UDP 与 TCP |
+| `dns.server.routes` | DNS 上游路由顺序表；只对 DNS 服务端有效，与代理目标路由 `routing.rules` 独立 |
+| `dns.server.routes[].qtypes` | 数字 QTYPE 列表，例如 `1` 为 A、`28` 为 AAAA；省略表示匹配任意类型。首个匹配路由生效，未知 QTYPE 数字也按原值路由 |
+| `dns.server.routes[].doh` | 当前路由使用的 HTTPS DoH 上游 URL |
+| `dns.server.routes[].bootstrap` | 连接该 DoH 主机所使用的上游 IP 地址，避免启动前递归解析 |
+| `dns.server.routes[].timeout_ms` / `retries` | 该上游 resolver 的请求超时与重试次数 |
 | `inbounds[].protocol` | `socks` 或 `vless-enc` |
 | `inbounds[].tag` | 入站唯一标签，路由规则可引用 |
 | `inbounds[].listen` | 监听 IP |
@@ -172,6 +186,11 @@ routing:
 | `outbounds[].username` / `password` | 可选 SOCKS5 上游用户名/密码 |
 | `outbounds[].udp` | SOCKS5 出站是否允许 UDP，默认 `true` |
 | `outbounds[].uuid` / `encryption` | 上游 VLESS ENC UUID 和客户端公钥串 |
+
+### DNS 服务端语义与边界
+
+`dns.server` 是独立于代理目标路由的 DNS listener。UDP 和 TCP 共用配置的 `listen` 端口；每个请求按第一条匹配的 `qtypes` 转发，省略 `qtypes` 表示 catch-all。使用原始数值 QTYPE，不限制为 A/AAAA；未知值保留并交给 Hickory 的通用查询接口。标准 IN 类请求透传应答记录、TTL 和 RDATA；无路由返回 REFUSED，上游负响应保留相应 RCODE，超时/其他错误返回 SERVFAIL。畸形包丢弃。该服务会为客户端执行递归解析，默认示例只绑定 `127.0.0.1`；不要未经防火墙/访问控制直接暴露公网，否则会成为开放递归解析器。EDNS(0) 选项与 DNSSEC 查询参数未做透明透传。
+
 | `routing.rules[].inbound` | 匹配的入站标签列表 |
 | `routing.rules[].domain` | 目标域名或其父域名后缀 |
 | `routing.rules[].ip` | 目标 IP 字面量精确匹配；目标若是域名，不会为此规则先解析域名 |

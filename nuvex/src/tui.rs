@@ -49,7 +49,7 @@ fn tr(language: Language, en: &'static str, zh: &'static str, hant: &'static str
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Action {
     title: (&'static str, &'static str, &'static str),
     kind: ActionKind,
@@ -74,102 +74,104 @@ enum ActionKind {
     Quit,
 }
 
-fn actions() -> Vec<Action> {
-    vec![
-        Action {
-            title: (
-                "Install from GitHub Release",
-                "从 GitHub Release 安装",
-                "從 GitHub Release 安裝",
-            ),
-            kind: ActionKind::Install,
-        },
-        Action {
-            title: (
-                "Build and install locally",
-                "本地构建并安装",
-                "本地建置並安裝",
-            ),
-            kind: ActionKind::Build,
-        },
-        Action {
-            title: (
-                "Generate ENC inbound + URI",
-                "生成 ENC 入站与 URI",
-                "產生 ENC 入站與 URI",
-            ),
-            kind: ActionKind::Enc,
-        },
-        Action {
-            title: ("Edit configuration", "编辑配置", "編輯設定"),
-            kind: ActionKind::Edit,
-        },
-        Action {
-            title: (
-                "Show VLESS share URIs (plain terminal text)",
-                "显示 VLESS 分享 URI（纯文本）",
-                "顯示 VLESS 分享 URI（純文字）",
-            ),
-            kind: ActionKind::Uri,
-        },
-        Action {
-            title: ("Validate configuration", "校验配置", "校驗設定"),
-            kind: ActionKind::Check,
-        },
-        Action {
-            title: ("Start / enable service", "启动并启用服务", "啟動並啟用服務"),
-            kind: ActionKind::Start,
-        },
-        Action {
-            title: ("Stop service", "停止服务", "停止服務"),
-            kind: ActionKind::Stop,
-        },
-        Action {
-            title: ("Restart service", "重启服务", "重新啟動服務"),
-            kind: ActionKind::Restart,
-        },
-        Action {
-            title: ("Service status", "服务状态", "服務狀態"),
-            kind: ActionKind::Status,
-        },
-        Action {
-            title: (
-                "Live logs (Esc to return)",
-                "实时日志（Esc 返回）",
-                "即時日誌（Esc 返回）",
-            ),
-            kind: ActionKind::Logs,
-        },
-        Action {
-            title: (
-                "Update from GitHub Release",
-                "从 GitHub Release 更新",
-                "從 GitHub Release 更新",
-            ),
-            kind: ActionKind::Update,
-        },
-        Action {
-            title: (
-                "Uninstall (keep configuration)",
-                "卸载（保留配置）",
-                "解除安裝（保留設定）",
-            ),
-            kind: ActionKind::Uninstall,
-        },
-        Action {
-            title: (
-                "Language / 语言 / 語言",
-                "Language / 语言 / 語言",
-                "Language / 语言 / 語言",
-            ),
-            kind: ActionKind::Language,
-        },
-        Action {
-            title: ("Quit", "退出", "離開"),
-            kind: ActionKind::Quit,
-        },
-    ]
+fn actions() -> &'static [Action] {
+    &ACTIONS
 }
+
+const ACTIONS: [Action; 15] = [
+    Action {
+        title: (
+            "Install from GitHub Release",
+            "从 GitHub Release 安装",
+            "從 GitHub Release 安裝",
+        ),
+        kind: ActionKind::Install,
+    },
+    Action {
+        title: (
+            "Build and install locally",
+            "本地构建并安装",
+            "本地建置並安裝",
+        ),
+        kind: ActionKind::Build,
+    },
+    Action {
+        title: (
+            "Generate ENC inbound + URI",
+            "生成 ENC 入站与 URI",
+            "產生 ENC 入站與 URI",
+        ),
+        kind: ActionKind::Enc,
+    },
+    Action {
+        title: ("Edit configuration", "编辑配置", "編輯設定"),
+        kind: ActionKind::Edit,
+    },
+    Action {
+        title: (
+            "Show VLESS share URIs (plain terminal text)",
+            "显示 VLESS 分享 URI（纯文本）",
+            "顯示 VLESS 分享 URI（純文字）",
+        ),
+        kind: ActionKind::Uri,
+    },
+    Action {
+        title: ("Validate configuration", "校验配置", "校驗設定"),
+        kind: ActionKind::Check,
+    },
+    Action {
+        title: ("Start / enable service", "启动并启用服务", "啟動並啟用服務"),
+        kind: ActionKind::Start,
+    },
+    Action {
+        title: ("Stop service", "停止服务", "停止服務"),
+        kind: ActionKind::Stop,
+    },
+    Action {
+        title: ("Restart service", "重启服务", "重新啟動服務"),
+        kind: ActionKind::Restart,
+    },
+    Action {
+        title: ("Service status", "服务状态", "服務狀態"),
+        kind: ActionKind::Status,
+    },
+    Action {
+        title: (
+            "Live logs (Esc to return)",
+            "实时日志（Esc 返回）",
+            "即時日誌（Esc 返回）",
+        ),
+        kind: ActionKind::Logs,
+    },
+    Action {
+        title: (
+            "Update from GitHub Release",
+            "从 GitHub Release 更新",
+            "從 GitHub Release 更新",
+        ),
+        kind: ActionKind::Update,
+    },
+    Action {
+        title: (
+            "Uninstall (keep configuration)",
+            "卸载（保留配置）",
+            "解除安裝（保留設定）",
+        ),
+        kind: ActionKind::Uninstall,
+    },
+    Action {
+        title: (
+            "Language / 语言 / 語言",
+            "Language / 语言 / 語言",
+            "Language / 语言 / 語言",
+        ),
+        kind: ActionKind::Language,
+    },
+    Action {
+        title: ("Quit", "退出", "離開"),
+        kind: ActionKind::Quit,
+    },
+];
 
 struct Input {
     field: usize,
@@ -192,6 +194,7 @@ struct App {
     wizard: Option<Wizard>,
     confirm: Option<ActionKind>,
     last_refresh: Instant,
+    dirty: bool,
 }
 
 pub fn run(config: Option<PathBuf>) -> io::Result<()> {
@@ -224,8 +227,10 @@ pub fn run(config: Option<PathBuf>) -> io::Result<()> {
         wizard: None,
         confirm: None,
         last_refresh: Instant::now(),
+        dirty: true,
     };
     let mut terminal = setup_terminal()?;
+    terminal.draw(|frame| draw(frame, &app))?;
     let result = event_loop(&mut terminal, &mut app);
     restore_terminal(&mut terminal)?;
     result
@@ -239,18 +244,28 @@ fn event_loop(
         if app.last_refresh.elapsed() > Duration::from_secs(3) {
             app.details = overview(&app.config);
             app.last_refresh = Instant::now();
+            app.dirty = true;
         }
-        terminal.draw(|frame| draw(frame, app))?;
-        if !event::poll(Duration::from_millis(250))? {
+        if app.dirty {
+            terminal.draw(|frame| draw(frame, app))?;
+            app.dirty = false;
+        }
+        let refresh_in = Duration::from_secs(3).saturating_sub(app.last_refresh.elapsed());
+        if !event::poll(refresh_in)? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let event = event::read()?;
+        let key = match event {
+            Event::Resize(_, _) => {
+                terminal.draw(|frame| draw(frame, app))?;
+                app.dirty = false;
+                continue;
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => key,
+            _ => continue,
         };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
         if app.confirm.is_some() {
+            let was_confirming = app.confirm.is_some();
             match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     let action = app.confirm.take().unwrap();
@@ -263,9 +278,15 @@ fn event_loop(
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => app.confirm = None,
                 _ => {}
             }
+            app.dirty |= was_confirming && app.confirm.is_none();
+            if app.dirty {
+                terminal.draw(|frame| draw(frame, app))?;
+                app.dirty = false;
+            }
             continue;
         }
         if app.input.is_some() {
+            let old_input = app.input.as_ref().map(|input| input.value.as_str());
             match key.code {
                 KeyCode::Esc => {
                     app.input = None;
@@ -288,8 +309,14 @@ fn event_loop(
                 }
                 _ => {}
             }
+            app.dirty |= app.input.as_ref().map(|input| input.value.as_str()) != old_input;
+            if app.dirty {
+                terminal.draw(|frame| draw(frame, app))?;
+                app.dirty = false;
+            }
             continue;
         }
+        app.dirty = true;
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -313,24 +340,27 @@ fn event_loop(
                             let _ = Command::new(editor).arg(&app.config).status();
                         } else {
                             let _ = Command::new("journalctl")
+                                .arg("journalctl")
                                 .args(["-u", "nuvex", "-f"])
                                 .status();
                         }
                         app.details = overview(&app.config);
                         *terminal = setup_terminal()?;
+                        app.dirty = true;
                     }
                     ActionKind::Uri => {
                         // URI is sensitive and must be directly selectable without TUI decorations.
                         restore_terminal(terminal)?;
-                        let result = std::env::current_exe()
-                            .map_err(io::Error::other)
-                            .and_then(|binary| {
-                                Command::new(binary)
-                                    .arg("--config")
-                                    .arg(&app.config)
-                                    .arg("uri")
-                                    .status()
-                            });
+                        let result =
+                            std::env::current_exe()
+                                .map_err(io::Error::other)
+                                .and_then(|binary| {
+                                    Command::new(binary)
+                                        .arg("--config")
+                                        .arg(&app.config)
+                                        .arg("uri")
+                                        .status()
+                                });
                         match result {
                             Ok(status) if status.success() => {}
                             Ok(status) => eprintln!("URI command exited with {status}"),
@@ -341,6 +371,7 @@ fn event_loop(
                         let _ = std::io::stdin().read_line(&mut line);
                         app.details = overview(&app.config);
                         *terminal = setup_terminal()?;
+                        app.dirty = true;
                     }
                     ActionKind::Update | ActionKind::Uninstall => app.confirm = Some(action),
                     _ => app.run_command(match action {
@@ -363,6 +394,10 @@ fn event_loop(
                 }
             }
             _ => {}
+        }
+        if app.dirty {
+            terminal.draw(|frame| draw(frame, app))?;
+            app.dirty = false;
         }
     }
 }
@@ -421,6 +456,7 @@ impl App {
             Err(error) => error.to_string(),
         };
         self.details = overview(&self.config);
+        self.dirty = true;
     }
 
     fn run_command(&mut self, action: &str) {
@@ -440,6 +476,7 @@ impl App {
             Err(error) => error.to_string(),
         };
         self.details = overview(&self.config);
+        self.dirty = true;
     }
 }
 
@@ -491,29 +528,25 @@ fn draw(frame: &mut Frame, app: &App) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(outer[1]);
-    let items = actions()
-        .iter()
-        .map(|action| {
-            ListItem::new(tr(
-                app.language,
-                action.title.0,
-                action.title.1,
-                action.title.2,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let menu = List::new(items)
-        .block(
-            Block::default()
-                .title(tr(app.language, "Operations", "操作", "操作"))
-                .borders(Borders::ALL),
-        )
-        .highlight_symbol("▶ ")
-        .highlight_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
+    let menu = List::new(actions().iter().map(|action| {
+        ListItem::new(tr(
+            app.language,
+            action.title.0,
+            action.title.1,
+            action.title.2,
+        ))
+    }))
+    .block(
+        Block::default()
+            .title(tr(app.language, "Operations", "操作", "操作"))
+            .borders(Borders::ALL),
+    )
+    .highlight_symbol("▶ ")
+    .highlight_style(
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    );
     let mut state = ListState::default();
     state.select(Some(app.selected));
     frame.render_stateful_widget(menu, columns[0], &mut state);
@@ -522,7 +555,7 @@ fn draw(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(columns[1]);
     frame.render_widget(
-        Paragraph::new(app.details.clone())
+        Paragraph::new(app.details.as_str())
             .block(
                 Block::default()
                     .title(tr(app.language, "Configuration", "配置", "設定"))
@@ -532,7 +565,7 @@ fn draw(frame: &mut Frame, app: &App) {
         right[0],
     );
     frame.render_widget(
-        Paragraph::new(app.output.clone())
+        Paragraph::new(app.output.as_str())
             .block(
                 Block::default()
                     .title(tr(app.language, "Output", "输出", "輸出"))

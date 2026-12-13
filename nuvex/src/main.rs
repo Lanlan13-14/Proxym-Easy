@@ -54,8 +54,7 @@ enum Command {
     },
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw: Vec<String> = std::env::args().collect();
     if raw.get(1).map(String::as_str) == Some("--child") {
         let path = raw.get(2).ok_or("--child requires a config path")?;
@@ -64,9 +63,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .with_env_filter("debug")
             .with_target(false)
             .init();
-        return nuvex::serve(loaded)
-            .await
-            .map_err(|error| std::io::Error::other(error.to_string()).into());
+        return run_runtime(loaded.runtime.worker_threads, async move {
+            nuvex::serve(loaded)
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            Ok(())
+        });
     }
     let args = Args::parse();
     if let Some(Command::Tui { config }) = &args.command {
@@ -150,8 +152,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_env_filter(tracing_subscriber::EnvFilter::new(&loaded.log.level))
         .with_target(false)
         .init();
-    nuvex::serve(loaded)
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let workers = loaded.runtime.worker_threads;
+    run_runtime(workers, async move {
+        nuvex::serve(loaded)
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(())
+    })
+}
+
+/// `workers == None` keeps Tokio's default thread count. Zero is rejected by
+/// [`Config::validate`] before a runtime is built.
+fn run_runtime(
+    workers: Option<usize>,
+    task: impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(workers) = workers {
+        builder.worker_threads(workers);
+    }
+    let runtime = builder.build()?;
+    runtime.block_on(task)?;
     Ok(())
 }
