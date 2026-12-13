@@ -24,7 +24,7 @@ Nuvex 是基于 Rust 和 Tokio 的代理转换器。一个进程、一个 YAML �
 | 协议 | network | TLS | UDP | mux |
 |---|---|---|---|---|
 | SOCKS5 | TCP 监听 | 未实现 | 已实现，`udp: true` 时接受 `UDP ASSOCIATE` | 未实现 |
-| VLESS ENC | `tcp` 或 `ws` | 已实现。`tls` 可与 `tcp` 或 `ws` 组合；省略 `tls` 为明文 | 已实现。`command = 2` 的 XUDP，承载在同一条连接上 | `mux: true` 时每个 TCP 目标单独发送 command 3，地址为 `v1.mux.cool`，随后只开一个 session id。没有跨目标复用。UDP over mux 明确拒绝 |
+| VLESS ENC | `tcp` 或 `ws` | 已实现。`tls` 可与 `tcp` 或 `ws` 组合；省略 `tls` 为明文 | 已实现。`command = 2` 的 XUDP，每个数据报带自己的目标地址 | `mux: true` 时同一出站共用一条 command 3（`v1.mux.cool`）连接，承载多个 TCP 流与 UDP 数据报，child id 单调递增不复用 |
 | Shadowsocks | TCP 监听 | 未实现 | 已实现，SIP004 与 SIP022 数据报 | 未实现 |
 | Hysteria2 | QUIC | 已实现。入站使用 PEM 文件，出站只校验 Web PKI | 已实现，QUIC datagram | 未实现 |
 | `direct` | 系统 TCP/UDP | 不适用 | 已实现 | 不适用 |
@@ -265,7 +265,7 @@ UDP 和 TCP 共用 `listen`。请求使用第一条匹配的 `qtypes`，省略 `
 | `network` | `tcp` 或 `ws` | 否 | `tcp` | `ws` 时必须设置 `ws_path` |
 | `ws_path` | string | `ws` 时必填 | 省略 | 以 `/` 开头。`tcp` 时不能出现 |
 | `tls` | 对象 | 否 | 省略 | 省略表示明文。存在时先 TLS，再 WebSocket 或 VLESS |
-| `mux` | bool | 否 | `false` | `true` 时每个 TCP 目标单独拨一条 command 3 连接，地址是 `v1.mux.cool`，端口 0，然后只打开 session id 1。不是多目标复用 |
+| `mux` | bool | 否 | `false` | `true` 时该出站所有目标共用一条 command 3 连接（`v1.mux.cool`，端口 0）。TCP child 是按 8 KiB 切分的流；UDP child 一帧一个完整数据报并携带自己的地址。上限：每个 tag 一条 carrier、每条 carrier 1024 个 child、有界队列、无 child 时 60 秒空闲关闭 |
 
 `tls`：
 
@@ -297,6 +297,20 @@ UDP 和 TCP 共用 `listen`。请求使用第一条匹配的 `qtypes`，省略 `
 | `port` | 整数 | 是 | 无 | QUIC 端口 |
 | `password` | string | 是 | 无 | 认证密码 |
 | `server_name` | DNS 名或 IP | 是 | 无 | 证书名称。只信任 Web PKI，没有自定义 CA 字段 |
+
+## Mux 与 UDP 转发
+
+`outbounds[].mux: true` 时，该出站只拨一条 VLESS command 3 连接，目标为 `v1.mux.cool`、端口 0。每个入站连接变成这条连接上的一个 child：
+
+- TCP child：`New` 后按 8 KiB 切成 `Keep` + data 帧，对应 Xray `encodeBatch`。
+- UDP child：每个数据报一帧，`New` 带目标，`Keep` 重复该数据报自己的地址；`New` 带数据时还会带 8 字节 XUDP `GlobalID`。
+- child id 在一条 carrier 内从 1 单调递增，不复用；关闭发送一个 `End`，队列满时发送 `End(error)` 而不是无限堆积。
+- 资源上限：每个出站 tag 一条 carrier、每条 carrier 最多 1024 个 child、每条 child 有界队列、无 child 60 秒后关闭 carrier。carrier 退出时关闭所有 child。
+- 载体建立按 tag 串行（`dns.mux_init`），不持有全局池锁做网络握手。
+
+UDP 转发（SOCKS `UDP ASSOCIATE`、Shadowsocks UDP、Hysteria2 UDP、VLESS XUDP）现在都是并发模型：每个 `(client, target)` 一对一持有自己的上游 socket 和收发任务，DNS 与连接在各自任务里完成，静默或慢目标不会阻塞其他数据报。上游 socket 在该对空闲 60 秒内保留，因此回复总是从请求使用的同一上游返回，并且总是从客户端被告知的 association 地址发出。SOCKS association 只接受控制连接对端（或请求里声明的地址）发来的数据报，其它来源直接丢弃。
+
+Shadowsocks UDP 的 cipher 按客户端地址保存在入站 actor 里，只要该客户端还有活跃 pair 或在 60 秒内发过包就不会被重建，因此 SIP022 的 session id 与 packet id 不会在客户端仍可能复用时被重置。cipher 只由该 actor 使用，不跨任务共享。
 
 ## 可复制示例
 
@@ -416,23 +430,22 @@ MRS 和 SRS 会保留能够表达的逻辑组合。SRS 接受域名匹配、域�
 
 单元测试覆盖：
 
-- VLESS ENC 握手、记录层、请求头和 XUDP 长度前缀。
+- VLESS ENC 握手、记录层、请求头和 XUDP 元数据块（与 Mux 帧同一布局）。
 - 非 0 的 VLESS version 字节被拒绝，响应版本回显 0。
 - WebSocket upgrade 和 masked binary frame。
 - 本机生成证书上的 WebSocket over TLS 往返，等待有超时。
-- mux 帧编解码、超过 8192 字节的 payload，以及 UDP mux 帧被拒绝。
+- mux 帧编解码、Xray 布局的 golden 字节、UDP `New`/`Keep` 帧携带地址与 GlobalID、超过 8192 字节的 payload 被拒绝。
 - Shadowsocks 2017/2022 的编解码。
 - Hysteria2 使用本机证书的 TCP/UDP 回环。
 - 规则集容器的解析和 URL 限制。
 
-这些测试不构成与外部实现的互操作证据。出站 UDP 没有会话复用，也没有吞吐基准。
+这些测试不构成与外部实现的互操作证据。UDP 现在按 `(client, target)` 复用上游 socket 与 cipher，但没有吞吐基准。
 
 ## 未实现
 
 - VLESS Vision flow，以及标准 VLESS `encryption: none`。
 - 跳过 TLS 证书校验，以及 VLESS ENC、Hysteria2 的自定义 CA。
-- 多个 TCP 目标复用同一条 VLESS mux 连接。`mux: true` 仍然是每个目标一条 command 3 连接。
-- UDP over VLESS mux，以及 Xray mux 的 XUDP global id。
+- Xray mux 的 XUDP `GlobalID` 关联表（`XUDPManager`）。带非零 GlobalID 的 UDP `New` 帧会被解析，但按普通 UDP child 处理，不跨 carrier 合并同一 GlobalID 的流。
 - Shadowsocks 2022 的 EIH 身份头，因此多用户 SS2022 不可用。
 - SOCKS5、Shadowsocks 自己的 TLS 监听。
 - DNS listener 的 EDNS(0) 与 DNSSEC 透明透传。

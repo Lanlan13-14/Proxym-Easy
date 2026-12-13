@@ -114,7 +114,7 @@ outbounds:
     # 对应上面示例私钥的 X25519 公钥；生产配置必须成对重新生成。
     encryption: mlkem768x25519plus.xorpub.0rtt.cnTZEsFNM3ZVVP0wsuk3aFH5AZe6Dwe5S4Od1uuZB0Y
     network: tcp
-    mux: false                # true 时每个 TCP 目标单独发 command 3（v1.mux.cool）。UDP over mux 会被拒绝
+    mux: false                # true 时同一出站共用一条 command 3（v1.mux.cool）连接，承载多个 TCP 流与 UDP 数据报
 
   # VLESS ENC over WebSocket + TLS。没有跳过证书校验的选项。
   - protocol: vless-enc

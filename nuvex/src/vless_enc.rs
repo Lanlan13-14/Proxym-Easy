@@ -1035,6 +1035,7 @@ pub struct Session {
     use_aes: bool,
     xor: Option<XorState>,
     pending: Vec<u8>,
+    record_reader: RecordReader,
 }
 
 impl Session {
@@ -1060,6 +1061,7 @@ impl Session {
             use_aes,
             xor,
             pending: Vec::new(),
+            record_reader: RecordReader::new(),
         }
     }
 
@@ -1100,13 +1102,17 @@ impl Session {
     where
         S: AsyncReadExt + Unpin,
     {
-        let mut reader = RecordReader::new();
-        reader.read(self, socket).await
+        self.record_reader
+            .read_state(
+                socket,
+                &mut self.peer,
+                &self.united,
+                self.use_aes,
+                self.xor.as_mut().map(|xor| xor as &mut dyn InboundXor),
+            )
+            .await
     }
 
-    /// Same record as [`Self::read_record`], but `reader` keeps a partial header
-    /// or body. A dropped future can resume from those bytes instead of losing
-    /// them. `read_record` itself is not cancellation-safe.
     pub async fn read_record_with<S>(
         &mut self,
         socket: &mut S,
@@ -1115,7 +1121,15 @@ impl Session {
     where
         S: AsyncReadExt + Unpin,
     {
-        reader.read(self, socket).await
+        reader
+            .read_state(
+                socket,
+                &mut self.peer,
+                &self.united,
+                self.use_aes,
+                self.xor.as_mut().map(|xor| xor as &mut dyn InboundXor),
+            )
+            .await
     }
 
     /// Split the two AEAD directions so one task can read while another writes.
@@ -1146,23 +1160,13 @@ impl Session {
                 use_aes: self.use_aes,
                 xor: in_xor,
                 pending: self.pending,
+                record_reader: self.record_reader,
             },
             SessionWriter {
                 local: self.local,
                 xor: out_xor,
             },
         )
-    }
-
-    async fn read_raw<S>(&mut self, socket: &mut S, buffer: &mut [u8]) -> EncResult<()>
-    where
-        S: AsyncReadExt + Unpin,
-    {
-        socket.read_exact(buffer).await?;
-        if let Some(xor) = self.xor.as_mut() {
-            xor.apply_inbound(buffer);
-        }
-        Ok(())
     }
 }
 
@@ -1220,6 +1224,7 @@ pub struct SessionReader {
     use_aes: bool,
     xor: Option<DirectionXor>,
     pending: Vec<u8>,
+    record_reader: RecordReader,
 }
 
 impl SessionReader {
@@ -1227,8 +1232,15 @@ impl SessionReader {
     where
         S: AsyncReadExt + Unpin,
     {
-        let mut reader = RecordReader::new();
-        self.read_record_with(socket, &mut reader).await
+        self.record_reader
+            .read_state(
+                socket,
+                &mut self.peer,
+                &self.united,
+                self.use_aes,
+                self.xor.as_mut().map(|xor| xor as &mut dyn InboundXor),
+            )
+            .await
     }
 
     pub async fn read_record_with<S>(
@@ -1239,7 +1251,15 @@ impl SessionReader {
     where
         S: AsyncReadExt + Unpin,
     {
-        reader.read_split(self, socket).await
+        reader
+            .read_state(
+                socket,
+                &mut self.peer,
+                &self.united,
+                self.use_aes,
+                self.xor.as_mut().map(|xor| xor as &mut dyn InboundXor),
+            )
+            .await
     }
 
     pub async fn read_some<S>(&mut self, socket: &mut S, output: &mut [u8]) -> EncResult<usize>
@@ -1253,17 +1273,6 @@ impl SessionReader {
         output[..size].copy_from_slice(&self.pending[..size]);
         self.pending.drain(..size);
         Ok(size)
-    }
-
-    async fn read_raw<S>(&mut self, socket: &mut S, buffer: &mut [u8]) -> EncResult<()>
-    where
-        S: AsyncReadExt + Unpin,
-    {
-        socket.read_exact(buffer).await?;
-        if let Some(xor) = self.xor.as_mut() {
-            xor.apply(buffer, true);
-        }
-        Ok(())
     }
 }
 
@@ -1312,89 +1321,37 @@ impl RecordReader {
         Self::default()
     }
 
-    async fn read<S>(&mut self, session: &mut Session, socket: &mut S) -> EncResult<Vec<u8>>
-    where
-        S: AsyncReadExt + Unpin,
-    {
-        if session.peer.is_none() {
-            while self.server_random.len() < 16 {
-                let mut byte = [0u8; 1];
-                session.read_raw(socket, &mut byte).await?;
-                self.server_random.push(byte[0]);
-            }
-            install_peer(
-                &self.server_random,
-                &session.united,
-                session.use_aes,
-                &mut session.peer,
-                session.xor.as_mut().map(|xor| &mut xor.inbound),
-            );
-        }
-        while self.header.len() < 5 {
-            let mut byte = [0u8; 1];
-            session.read_raw(socket, &mut byte).await?;
-            self.header.push(byte[0]);
-        }
-        if self.body_len.is_none() {
-            self.body_len = Some(decode_header(&self.header)?);
-        }
-        let length = self.body_len.unwrap();
-        while self.body.len() < length {
-            let mut byte = [0u8; 1];
-            session.read_raw(socket, &mut byte).await?;
-            self.body.push(byte[0]);
-        }
-        let plain = session
-            .peer
-            .as_mut()
-            .expect("peer AEAD initialized")
-            .open(&self.body, &self.header)?;
-        self.header.clear();
-        self.body.clear();
-        self.body_len = None;
-        Ok(plain)
-    }
-
-    async fn read_split<S>(
+    async fn read_state<S: AsyncReadExt + Unpin>(
         &mut self,
-        session: &mut SessionReader,
         socket: &mut S,
-    ) -> EncResult<Vec<u8>>
-    where
-        S: AsyncReadExt + Unpin,
-    {
-        if session.peer.is_none() {
+        peer: &mut Option<AeadState>,
+        united: &[u8],
+        use_aes: bool,
+        mut xor: Option<&mut dyn InboundXor>,
+    ) -> EncResult<Vec<u8>> {
+        if peer.is_none() {
             while self.server_random.len() < 16 {
-                let mut byte = [0u8; 1];
-                session.read_raw(socket, &mut byte).await?;
-                self.server_random.push(byte[0]);
+                let wanted = (16 - self.server_random.len()).min(8192);
+                let mut buffer = vec![0u8; wanted];
+                let count = socket.read(&mut buffer).await?;
+                if count == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                self.server_random.extend_from_slice(&buffer[..count]);
             }
-            install_peer(
-                &self.server_random,
-                &session.united,
-                session.use_aes,
-                &mut session.peer,
-                session.xor.as_mut().map(|xor| &mut xor.cipher),
-            );
+            *peer = Some(AeadState::new(&self.server_random, united, use_aes));
+            if let Some(xor) = xor.as_mut() {
+                xor.install(united, &self.server_random);
+            }
         }
-        while self.header.len() < 5 {
-            let mut byte = [0u8; 1];
-            session.read_raw(socket, &mut byte).await?;
-            self.header.push(byte[0]);
-        }
+        append_raw(socket, &mut self.header, 5, &mut xor).await?;
         if self.body_len.is_none() {
             self.body_len = Some(decode_header(&self.header)?);
         }
-        let length = self.body_len.unwrap();
-        while self.body.len() < length {
-            let mut byte = [0u8; 1];
-            session.read_raw(socket, &mut byte).await?;
-            self.body.push(byte[0]);
-        }
-        let plain = session
-            .peer
+        append_raw(socket, &mut self.body, self.body_len.unwrap(), &mut xor).await?;
+        let plain = peer
             .as_mut()
-            .expect("peer AEAD initialized")
+            .expect("peer initialized")
             .open(&self.body, &self.header)?;
         self.header.clear();
         self.body.clear();
@@ -1403,18 +1360,45 @@ impl RecordReader {
     }
 }
 
-fn install_peer(
-    server_random: &[u8],
-    united: &[u8],
-    use_aes: bool,
-    peer: &mut Option<AeadState>,
-    inbound_cipher: Option<&mut Option<Ctr>>,
-) {
-    let server_random = <[u8; 16]>::try_from(server_random).expect("16 server random bytes");
-    *peer = Some(AeadState::new(&server_random, united, use_aes));
-    if let Some(cipher) = inbound_cipher {
-        *cipher = Some(new_ctr(united, &server_random));
+trait InboundXor: Send {
+    fn apply(&mut self, bytes: &mut [u8]);
+    fn install(&mut self, united: &[u8], random: &[u8]);
+}
+impl InboundXor for XorState {
+    fn apply(&mut self, bytes: &mut [u8]) {
+        self.apply_inbound(bytes);
     }
+    fn install(&mut self, united: &[u8], random: &[u8]) {
+        self.inbound = Some(new_ctr(united, random));
+    }
+}
+impl InboundXor for DirectionXor {
+    fn apply(&mut self, bytes: &mut [u8]) {
+        self.apply(bytes, true);
+    }
+    fn install(&mut self, united: &[u8], random: &[u8]) {
+        self.cipher = Some(new_ctr(united, random));
+    }
+}
+async fn append_raw<S: AsyncReadExt + Unpin>(
+    socket: &mut S,
+    target: &mut Vec<u8>,
+    length: usize,
+    xor: &mut Option<&mut dyn InboundXor>,
+) -> EncResult<()> {
+    let mut buffer = [0u8; 8192];
+    while target.len() < length {
+        let wanted = (length - target.len()).min(buffer.len());
+        let count = socket.read(&mut buffer[..wanted]).await?;
+        if count == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        if let Some(xor) = xor.as_mut() {
+            xor.apply(&mut buffer[..count]);
+        }
+        target.extend_from_slice(&buffer[..count]);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1444,15 +1428,22 @@ impl VlessRequest {
         }
     }
     pub fn encode(&self) -> Vec<u8> {
+        // A malformed domain cannot be encoded; the caller supplied it from
+        // config or a decoded header, so surface it as an empty request that
+        // the peer rejects rather than panicking here.
+        self.try_encode().unwrap_or_default()
+    }
+
+    pub fn try_encode(&self) -> EncResult<Vec<u8>> {
         let mut out = Vec::with_capacity(64);
         out.push(VERSION);
         out.extend_from_slice(&self.uuid);
         out.push(0);
         out.push(self.command);
         if self.command != crate::vless_mux::COMMAND_MUX {
-            write_address(&mut out, &self.address, self.port);
+            write_address(&mut out, &self.address, self.port)?;
         }
-        out
+        Ok(out)
     }
     pub fn decode(bytes: &[u8]) -> EncResult<(Self, usize)> {
         if bytes.len() < 19 {
@@ -1471,12 +1462,12 @@ impl VlessRequest {
         }
         let command = bytes[command_at];
         if command == crate::vless_mux::COMMAND_MUX {
-            // Xray sends no address for command 3; the mux frames start right after the command byte.
+            // Command 3 carries no address bytes.
             return Ok((
                 Self {
                     uuid,
                     command,
-                    address: String::new(),
+                    address: crate::vless_mux::MUX_ADDRESS.to_owned(),
                     port: 0,
                 },
                 command_at + 1,
@@ -1502,10 +1493,14 @@ pub fn decode_response(bytes: &[u8]) -> EncResult<usize> {
     if bytes.len() < 2 || bytes[0] != VERSION {
         return Err(EncError::Record("invalid VLESS response".into()));
     }
-    Ok(2 + usize::from(bytes[1]))
+    let consumed = 2 + usize::from(bytes[1]);
+    if bytes.len() < consumed {
+        return Err(EncError::Record("truncated VLESS response addons".into()));
+    }
+    Ok(consumed)
 }
 
-fn write_address(out: &mut Vec<u8>, address: &str, port: u16) {
+fn write_address(out: &mut Vec<u8>, address: &str, port: u16) -> EncResult<()> {
     out.extend_from_slice(&port.to_be_bytes());
     if let Ok(ip) = address.parse::<Ipv4Addr>() {
         out.push(1);
@@ -1514,10 +1509,16 @@ fn write_address(out: &mut Vec<u8>, address: &str, port: u16) {
         out.push(3);
         out.extend_from_slice(&ip.octets());
     } else {
+        let length = u8::try_from(address.len())
+            .map_err(|_| EncError::Record("VLESS domain exceeds 255 bytes".into()))?;
+        if length == 0 {
+            return Err(EncError::Record("VLESS domain is empty".into()));
+        }
         out.push(2);
-        out.push(address.len() as u8);
+        out.push(length);
         out.extend_from_slice(address.as_bytes());
     }
+    Ok(())
 }
 
 fn read_address(bytes: &[u8]) -> EncResult<(String, u16, usize)> {
@@ -1526,7 +1527,7 @@ fn read_address(bytes: &[u8]) -> EncResult<(String, u16, usize)> {
     }
     let port = u16::from_be_bytes([bytes[0], bytes[1]]);
     match bytes[2] {
-        1 => Ok((
+        1 if bytes.len() >= 7 => Ok((
             Ipv4Addr::new(bytes[3], bytes[4], bytes[5], bytes[6]).to_string(),
             port,
             7,
@@ -1538,12 +1539,15 @@ fn read_address(bytes: &[u8]) -> EncResult<(String, u16, usize)> {
                     .ok_or_else(|| EncError::Record("truncated domain".into()))?,
             );
             let end = 4 + len;
+            if len == 0 || bytes.len() < end {
+                return Err(EncError::Record("truncated VLESS domain".into()));
+            }
             let domain = std::str::from_utf8(&bytes[4..end])
                 .map_err(|_| EncError::Record("domain is not UTF-8".into()))?
                 .to_owned();
             Ok((domain, port, end))
         }
-        3 => {
+        3 if bytes.len() >= 19 => {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&bytes[3..19]);
             Ok((Ipv6Addr::from(octets).to_string(), port, 19))
@@ -1671,26 +1675,96 @@ fn aes_hardware() -> bool {
     }
 }
 
+/// One XUDP packet as carried on a VLESS command-2 stream.
+///
+/// The body is the same metadata block as a Mux frame (`common/xudp/xudp.go`
+/// `PacketWriter`): `uint16 length | uint16 session id | status | option
+/// | [network, port, address] | [uint16 payload length | payload]`. The first
+/// packet uses status `New` and carries the target; later packets use `Keep`
+/// and repeat the address of that datagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XudpPacket {
+    pub session_id: u16,
+    pub address: String,
+    pub port: u16,
+    pub payload: Vec<u8>,
+}
+
 pub fn encode_xudp_packet(payload: &[u8]) -> EncResult<Vec<u8>> {
+    encode_xudp_packet_to("0.0.0.0", 0, payload)
+}
+
+/// Encodes one XUDP `New` datagram for `host:port`.
+pub fn encode_xudp_packet_to(host: &str, port: u16, payload: &[u8]) -> EncResult<Vec<u8>> {
     if payload.len() > u16::MAX as usize {
         return Err(EncError::Record("XUDP packet exceeds 65535 bytes".into()));
     }
-    let mut packet = Vec::with_capacity(payload.len() + 2);
-    packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    packet.extend_from_slice(payload);
-    Ok(packet)
+    crate::vless_mux::MuxFrame::open_udp(0, host, port, payload, None)
+        .and_then(|frame| frame.encode())
 }
 
+/// Decodes every XUDP packet in `packet`. Returns each payload with its own
+/// source address, which is how a VLESS UDP stream carries many targets.
+pub fn decode_xudp_packets(packet: &[u8]) -> EncResult<Vec<XudpPacket>> {
+    let mut out = Vec::new();
+    let mut rest = packet;
+    while !rest.is_empty() {
+        let (frame, consumed) = crate::vless_mux::MuxFrame::decode(rest)?;
+        let address = frame.address.clone().unwrap_or_default();
+        let port = frame.port.unwrap_or(0);
+        out.push(XudpPacket {
+            session_id: frame.session_id,
+            address,
+            port,
+            payload: frame.payload,
+        });
+        rest = &rest[consumed..];
+    }
+    Ok(out)
+}
+
+/// Decodes the leading XUDP packets of `packet`.
+///
+/// Returns `None` when the slice holds less than one whole packet, so a caller
+/// can wait for more bytes instead of failing a stream that is still arriving.
+pub fn try_decode_xudp_packets(packet: &[u8]) -> EncResult<Option<(Vec<XudpPacket>, usize)>> {
+    let mut out = Vec::new();
+    let mut consumed = 0usize;
+    let mut rest = packet;
+    while !rest.is_empty() {
+        match crate::vless_mux::MuxFrame::decode(rest) {
+            Ok((frame, used)) => {
+                out.push(XudpPacket {
+                    session_id: frame.session_id,
+                    address: frame.address.clone().unwrap_or_default(),
+                    port: frame.port.unwrap_or(0),
+                    payload: frame.payload,
+                });
+                consumed += used;
+                rest = &rest[used..];
+            }
+            Err(error) if is_truncated(&error) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((!out.is_empty()).then_some((out, consumed)))
+}
+
+fn is_truncated(error: &EncError) -> bool {
+    matches!(error, EncError::Record(message) if message.contains("truncated"))
+}
+
+/// Backwards-compatible single-packet decode used by tests and older call
+/// sites. Returns the first payload and the bytes it consumed.
 pub fn decode_xudp_packet(packet: &[u8]) -> EncResult<(Vec<u8>, usize)> {
     if packet.len() < 2 {
         return Err(EncError::Record("XUDP packet is truncated".into()));
     }
-    let length = usize::from(u16::from_be_bytes([packet[0], packet[1]]));
-    let end = 2 + length;
-    if packet.len() < end {
+    let (frame, consumed) = crate::vless_mux::MuxFrame::decode(packet)?;
+    if frame.payload.is_empty() {
         return Err(EncError::Record("XUDP payload is truncated".into()));
     }
-    Ok((packet[2..end].to_vec(), end))
+    Ok((frame.payload, consumed))
 }
 
 #[cfg(test)]
@@ -1798,18 +1872,79 @@ mod tests {
     fn socks_udp_round_trips_through_xudp() {
         let socks = crate::socks5::encode_udp_packet("203.0.113.10", 53, b"query");
         let (host, port, payload) = crate::socks5::decode_udp_packet(&socks).unwrap();
-        let xudp = encode_xudp_packet(&payload).unwrap();
-        let (decoded, consumed) = decode_xudp_packet(&xudp).unwrap();
-        let returned = crate::socks5::encode_udp_packet(&host, port, &decoded);
-        assert_eq!(consumed, xudp.len());
+        let xudp = encode_xudp_packet_to(&host, port, &payload).unwrap();
+        let packets = decode_xudp_packets(&xudp).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].address, host);
+        assert_eq!(packets[0].port, port);
+        let returned = crate::socks5::encode_udp_packet(
+            &packets[0].address,
+            packets[0].port,
+            &packets[0].payload,
+        );
         assert_eq!(returned, socks);
     }
 
+    /// `common/xudp/xudp.go` `PacketWriter`: a `New` UDP frame is
+    /// `uint16 length | uint16 session | 0x01 | 0x01 | 0x02 | port | addr
+    /// | uint16 payload length | payload`.
     #[test]
-    fn xudp_uses_xray_length_prefix() {
-        let packet = encode_xudp_packet(&[1, 2, 3, 4]).unwrap();
-        assert_eq!(packet, vec![0, 4, 1, 2, 3, 4]);
-        let (payload, consumed) = decode_xudp_packet(&packet).unwrap();
-        assert_eq!((payload, consumed), (vec![1, 2, 3, 4], 6));
+    fn xudp_new_frame_matches_xray_wire_bytes() {
+        let packet = encode_xudp_packet_to("203.0.113.10", 53, &[1, 2, 3, 4]).unwrap();
+        let expected: Vec<u8> = [
+            &[0x00u8, 0x0C][..],
+            &[
+                0x00, 0x00, 0x01, 0x01, 0x02, 0x00, 0x35, 0x01, 203, 0, 113, 10,
+            ],
+            &[0x00, 0x04],
+            &[1, 2, 3, 4],
+        ]
+        .concat();
+        assert_eq!(packet, expected);
+        let packets = decode_xudp_packets(&expected).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].address, "203.0.113.10");
+        assert_eq!(packets[0].port, 53);
+        assert_eq!(packets[0].payload, vec![1, 2, 3, 4]);
+    }
+
+    /// A `Keep` UDP frame repeats the address of its own datagram, so one
+    /// stream can carry several targets.
+    #[test]
+    fn xudp_keep_frames_keep_their_own_address() {
+        let mut stream = encode_xudp_packet_to("1.1.1.1", 53, b"a").unwrap();
+        stream.extend_from_slice(&encode_xudp_packet_to("1.0.0.1", 123, b"bb").unwrap());
+        let packets = decode_xudp_packets(&stream).unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(
+            (
+                packets[0].address.as_str(),
+                packets[0].port,
+                packets[0].payload.clone()
+            ),
+            ("1.1.1.1", 53, b"a".to_vec())
+        );
+        assert_eq!(
+            (
+                packets[1].address.as_str(),
+                packets[1].port,
+                packets[1].payload.clone()
+            ),
+            ("1.0.0.1", 123, b"bb".to_vec())
+        );
+    }
+
+    /// A partial frame must be reported as "wait for more bytes", not dropped.
+    #[test]
+    fn xudp_partial_frame_waits_for_more_bytes() {
+        let packet = encode_xudp_packet_to("1.1.1.1", 53, b"abc").unwrap();
+        assert_eq!(
+            try_decode_xudp_packets(&packet[..packet.len() - 1]).unwrap(),
+            None
+        );
+        assert_eq!(try_decode_xudp_packets(&[]).unwrap(), None);
+        let (packets, consumed) = try_decode_xudp_packets(&packet).unwrap().unwrap();
+        assert_eq!(consumed, packet.len());
+        assert_eq!(packets[0].payload, b"abc");
     }
 }

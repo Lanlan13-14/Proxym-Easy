@@ -98,10 +98,6 @@ const QPACK_METHOD_POST: u64 = 20;
 const QPACK_SCHEME_HTTPS: u64 = 23;
 const QPACK_STATUS_200: u64 = 25;
 
-const MSG_TCP_REQUEST: u8 = 0x03;
-const MSG_TCP_RESPONSE: u8 = 0x04;
-const MSG_TCP_PAYLOAD: u8 = 0x05;
-
 #[derive(Debug)]
 pub enum Hy2Error {
     Protocol(String),
@@ -992,36 +988,49 @@ fn server_tls(cert_pem: &[u8], key_pem: &[u8]) -> Hy2Result<ServerConfig> {
     Ok(config)
 }
 
-async fn write_msg(send: &mut SendStream, kind: u8, payload: &[u8]) -> Hy2Result<()> {
-    let mut framed = Vec::with_capacity(1 + 8 + payload.len());
-    framed.push(kind);
-    encode_varint(payload.len() as u64, &mut framed)?;
-    framed.extend_from_slice(payload);
-    send.write_all(&framed)
-        .await
-        .map_err(|error| Hy2Error::Io(error.to_string()))
+async fn read_stream_varint(recv: &mut RecvStream) -> Hy2Result<u64> {
+    let mut bytes = [0u8; 8];
+    read_exact(recv, &mut bytes[..1]).await?;
+    let width = 1usize << (bytes[0] >> 6);
+    read_exact(recv, &mut bytes[1..width]).await?;
+    let mut rest = &bytes[..width];
+    take_varint(&mut rest)
 }
-
-async fn read_msg(recv: &mut RecvStream, max_len: usize) -> Hy2Result<(u8, Vec<u8>)> {
-    let mut kind = [0u8; 1];
-    read_exact(recv, &mut kind).await?;
-    let mut first = [0u8; 1];
-    read_exact(recv, &mut first).await?;
-    let length_len = 1usize << (first[0] >> 6);
-    let mut encoded = vec![0u8; length_len];
-    encoded[0] = first[0];
-    if length_len > 1 {
-        read_exact(recv, &mut encoded[1..]).await?;
+async fn read_stream_bytes(recv: &mut RecvStream, limit: usize) -> Hy2Result<Vec<u8>> {
+    let size = read_stream_varint(recv).await?;
+    if size > limit as u64 {
+        return Err(Hy2Error::Limit("stream field too large".into()));
     }
-    let (length, _) = decode_varint(&encoded)?;
-    if length as usize > max_len {
-        return Err(Hy2Error::Limit(format!("frame is {length} bytes")));
+    let mut bytes = vec![0u8; size as usize];
+    read_exact(recv, &mut bytes).await?;
+    Ok(bytes)
+}
+async fn read_tcp_request(recv: &mut RecvStream) -> Hy2Result<TcpRequest> {
+    if read_stream_varint(recv).await? != FRAME_TYPE_TCP_REQUEST {
+        return Err(Hy2Error::Protocol("expected TCP request 0x401".into()));
     }
-    let mut payload = vec![0u8; length as usize];
-    if !payload.is_empty() {
-        read_exact(recv, &mut payload).await?;
-    }
-    Ok((kind[0], payload))
+    let address = read_stream_bytes(recv, MAX_ADDRESS_LENGTH).await?;
+    let padding = read_stream_bytes(recv, MAX_PADDING_LENGTH).await?;
+    Ok(TcpRequest {
+        address: utf8(&address)?,
+        padding,
+    })
+}
+async fn read_tcp_response(recv: &mut RecvStream) -> Hy2Result<TcpResponse> {
+    let mut status = [0u8; 1];
+    read_exact(recv, &mut status).await?;
+    let ok = match status[0] {
+        TCP_STATUS_OK => true,
+        TCP_STATUS_ERROR => false,
+        _ => return Err(Hy2Error::Protocol("invalid TCP response status".into())),
+    };
+    let message = read_stream_bytes(recv, MAX_MESSAGE_LENGTH).await?;
+    let padding = read_stream_bytes(recv, MAX_PADDING_LENGTH).await?;
+    Ok(TcpResponse {
+        ok,
+        message: utf8(&message)?,
+        padding,
+    })
 }
 
 async fn read_exact(recv: &mut RecvStream, buf: &mut [u8]) -> Hy2Result<()> {
@@ -1050,7 +1059,6 @@ fn tls_failure(error: impl std::fmt::Display) -> Hy2Error {
 pub struct TcpStream {
     send: SendStream,
     recv: RecvStream,
-    pending: Vec<u8>,
 }
 
 impl TcpStream {
@@ -1058,7 +1066,7 @@ impl TcpStream {
         if bytes.len() > 64 * 1024 {
             return Err(Hy2Error::Limit("tcp write exceeds 65536 bytes".into()));
         }
-        write_msg(&mut self.send, MSG_TCP_PAYLOAD, bytes).await
+        self.send.write_all(bytes).await.map_err(io_err)
     }
 
     pub async fn read(&mut self, buf: &mut [u8]) -> Hy2Result<usize> {
@@ -1066,22 +1074,11 @@ impl TcpStream {
     }
 
     async fn pull_payload(&mut self, buf: &mut [u8]) -> Hy2Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.pending.is_empty() {
-            let (kind, payload) = read_msg(&mut self.recv, 64 * 1024).await?;
-            if kind != MSG_TCP_PAYLOAD {
-                return Err(Hy2Error::Protocol(format!(
-                    "unexpected tcp frame {kind:#x}"
-                )));
-            }
-            self.pending = payload;
-        }
-        let amount = buf.len().min(self.pending.len());
-        buf[..amount].copy_from_slice(&self.pending[..amount]);
-        self.pending.drain(..amount);
-        Ok(amount)
+        self.recv
+            .read(buf)
+            .await
+            .map(|size| size.unwrap_or(0))
+            .map_err(io_err)
     }
 
     pub async fn shutdown(&mut self) -> Hy2Result<()> {
@@ -1126,6 +1123,7 @@ impl UdpAssociation {
 }
 
 struct ClientInner {
+    _endpoint: Endpoint,
     connection: Connection,
     next_session: AtomicU32,
     udp_enabled: AtomicBool,
@@ -1156,21 +1154,14 @@ impl Hy2Client {
             address: join_host_port(host, port),
             padding: random_padding(TCP_REQUEST_PADDING_MIN, TCP_REQUEST_PADDING_MAX),
         };
-        write_msg(&mut send, MSG_TCP_REQUEST, &encode_tcp_request(&request)?).await?;
-        let (kind, payload) =
-            read_msg(&mut recv, MAX_MESSAGE_LENGTH + MAX_PADDING_LENGTH + 32).await?;
-        if kind != MSG_TCP_RESPONSE {
-            return Err(Hy2Error::Protocol("missing tcp response".into()));
-        }
-        let response = decode_tcp_response(&payload)?;
+        send.write_all(&encode_tcp_request(&request)?)
+            .await
+            .map_err(io_err)?;
+        let response = read_tcp_response(&mut recv).await?;
         if !response.ok {
             return Err(Hy2Error::Protocol(response.message));
         }
-        Ok(TcpStream {
-            send,
-            recv,
-            pending: Vec::new(),
-        })
+        Ok(TcpStream { send, recv })
     }
 
     pub async fn open_udp(&self) -> Hy2Result<UdpAssociation> {
@@ -1207,7 +1198,6 @@ impl Hy2Client {
 pub struct ServerTcp {
     send: SendStream,
     recv: RecvStream,
-    pending: Vec<u8>,
     responded: bool,
 }
 
@@ -1224,12 +1214,10 @@ impl ServerTcp {
             message: message.to_owned(),
             padding: random_padding(TCP_RESPONSE_PADDING_MIN, TCP_RESPONSE_PADDING_MAX),
         };
-        write_msg(
-            &mut self.send,
-            MSG_TCP_RESPONSE,
-            &encode_tcp_response(&response)?,
-        )
-        .await?;
+        self.send
+            .write_all(&encode_tcp_response(&response)?)
+            .await
+            .map_err(io_err)?;
         self.responded = true;
         if !ok {
             let _ = self.send.finish();
@@ -1244,24 +1232,15 @@ impl ServerTcp {
         if bytes.len() > 64 * 1024 {
             return Err(Hy2Error::Limit("tcp write exceeds 65536 bytes".into()));
         }
-        write_msg(&mut self.send, MSG_TCP_PAYLOAD, bytes).await
+        self.send.write_all(bytes).await.map_err(io_err)
     }
 
     pub async fn read(&mut self, buf: &mut [u8]) -> Hy2Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.pending.is_empty() {
-            let (kind, payload) = read_msg(&mut self.recv, 64 * 1024).await?;
-            if kind != MSG_TCP_PAYLOAD {
-                return Err(Hy2Error::Protocol("unexpected tcp payload".into()));
-            }
-            self.pending = payload;
-        }
-        let amount = buf.len().min(self.pending.len());
-        buf[..amount].copy_from_slice(&self.pending[..amount]);
-        self.pending.drain(..amount);
-        Ok(amount)
+        self.recv
+            .read(buf)
+            .await
+            .map(|size| size.unwrap_or(0))
+            .map_err(io_err)
     }
 }
 
@@ -1435,6 +1414,7 @@ pub async fn connect_client(
     let (response, http_driver) = http3_authenticate_client(&connection, password).await?;
     let (outbound, outbound_rx) = mpsc::channel(256);
     let inner = Arc::new(ClientInner {
+        _endpoint: endpoint,
         connection: connection.clone(),
         next_session: AtomicU32::new(1),
         udp_enabled: AtomicBool::new(response.udp_enabled),
@@ -1779,16 +1759,11 @@ async fn serve_tcp(
     send: SendStream,
     mut recv: RecvStream,
 ) -> Hy2Result<()> {
-    let (kind, payload) = read_msg(&mut recv, MAX_ADDRESS_LENGTH + MAX_PADDING_LENGTH + 32).await?;
-    if kind != MSG_TCP_REQUEST {
-        return Err(Hy2Error::Protocol("expected tcp request".into()));
-    }
-    let request = decode_tcp_request(&payload)?;
+    let request = timeout("TCP request", read_tcp_request(&mut recv)).await??;
     let (host, port) = split_host_port(&request.address)?;
     let stream = ServerTcp {
         send,
         recv,
-        pending: Vec::new(),
         responded: false,
     };
     inner
@@ -1804,6 +1779,7 @@ async fn dispatch_udp(inner: &ServerInner, message: UdpMessage) -> Hy2Result<()>
     let mut created = None;
     let datagram = {
         let mut sessions = inner.udp_sessions.lock().expect("server udp sessions");
+        sessions.retain(|_, session| !session.tx.is_closed());
         if !sessions.contains_key(&session_id) && sessions.len() >= MAX_UDP_SESSIONS {
             return Err(Hy2Error::Limit("too many udp sessions".into()));
         }

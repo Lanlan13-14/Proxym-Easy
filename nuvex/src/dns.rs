@@ -37,6 +37,9 @@ pub struct DnsClient {
     resolver: TokioResolver,
     cache: Mutex<HashMap<String, CacheEntry>>,
     ttl: Duration,
+    pub(crate) mux_pool:
+        tokio::sync::Mutex<HashMap<String, std::sync::Arc<crate::vless_mux_runtime::Carrier>>>,
+    pub(crate) mux_init: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct CacheEntry {
@@ -86,6 +89,8 @@ impl DnsClient {
             Resolver::builder_with_config(resolver_config, TokioConnectionProvider::default());
         let resolver = builder.with_options(opts).build();
         Ok(Self {
+            mux_pool: tokio::sync::Mutex::new(HashMap::new()),
+            mux_init: tokio::sync::Mutex::new(HashMap::new()),
             resolver,
             cache: Mutex::new(HashMap::new()),
             ttl: Duration::from_secs(config.cache_ttl_seconds),

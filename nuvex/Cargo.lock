@@ -775,30 +775,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nuvex-h3"
-version = "0.0.8"
-dependencies = [
- "bytes",
- "fastrand",
- "futures-util",
- "http",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
-name = "nuvex-h3-quinn"
-version = "0.0.10"
-dependencies = [
- "bytes",
- "futures",
- "nuvex-h3",
- "quinn",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1254,12 +1230,12 @@ dependencies = [
  "ctr",
  "fips203",
  "flate2",
- "nuvex-h3",
- "nuvex-h3-quinn",
  "hickory-resolver",
  "hkdf",
  "hmac",
  "http",
+ "nuvex-h3",
+ "nuvex-h3-quinn",
  "quinn",
  "rand 0.8.8",
  "rand_core 0.6.4",
@@ -1273,12 +1249,37 @@ dependencies = [
  "sha1",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
  "webpki-roots 0.26.11",
  "x25519-dalek",
+]
+
+[[package]]
+name = "nuvex-h3"
+version = "0.0.8"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "nuvex-h3-quinn"
+version = "0.0.10"
+dependencies = [
+ "bytes",
+ "futures",
+ "nuvex-h3",
+ "quinn",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

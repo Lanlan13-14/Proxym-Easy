@@ -178,6 +178,7 @@ pub struct WsStream<S> {
     fragment: Option<u8>,
     write_buffer: Vec<u8>,
     failed: Option<String>,
+    closing: bool,
 }
 
 impl<S> WsStream<S> {
@@ -193,6 +194,7 @@ impl<S> WsStream<S> {
             fragment: None,
             write_buffer: Vec::new(),
             failed: None,
+            closing: false,
         }
     }
 }
@@ -246,6 +248,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         let start = output.filled().len();
         loop {
             let this = self.as_mut().get_mut();
+            if output.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
             if let Some(error) = &this.failed {
                 return Poll::Ready(Err(io::Error::other(error.clone())));
             }
@@ -278,10 +283,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Err(error) = self.as_mut().get_mut().queue_binary(bytes) {
+        if self.closing {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "WebSocket is closing",
+            )));
+        }
+        if !self.write_buffer.is_empty() {
+            match self.as_mut().poll_flush(context) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let count = bytes.len().min(16 * 1024);
+        if let Err(error) = self.as_mut().get_mut().queue_binary(&bytes[..count]) {
             return Poll::Ready(Err(io::Error::other(error)));
         }
-        self.poll_flush(context).map_ok(|_| bytes.len())
+        // Once accepted, report these bytes exactly once even if the socket
+        // is blocked. Flush is retried before accepting the next chunk.
+        match self.as_mut().poll_flush(context) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(count)),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -304,8 +331,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let close = encode_frame(0x8, &[], None).expect("empty close frame");
-        this.write_buffer.extend_from_slice(&close);
+        if !this.closing {
+            this.queue_control(0x8, &[]).map_err(io::Error::other)?;
+            this.closing = true;
+        }
         match Pin::new(&mut *this).poll_flush(context) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.stream).poll_shutdown(context),
             other => other,
@@ -319,6 +348,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         context: &mut Context<'_>,
     ) -> Poll<io::Result<Option<Vec<u8>>>> {
         loop {
+            if !self.write_buffer.is_empty() {
+                match self.as_mut().poll_flush(context) {
+                    Poll::Ready(Ok(())) => {}
+                    other => return other.map_ok(|()| None),
+                }
+            }
             let this = self.as_mut().get_mut();
             if this.incoming_pos == this.incoming.len() {
                 let mut buffer = [0u8; 8192];
@@ -342,6 +377,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                     return Poll::Ready(Err(io::Error::other(error)));
                 }
             }) else {
+                let mut buffer = [0u8; 8192];
+                let mut read = ReadBuf::new(&mut buffer);
+                match Pin::new(&mut this.stream).poll_read(context, &mut read) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated WebSocket header",
+                        )))
+                    }
+                    Poll::Ready(Ok(())) => this.incoming.extend_from_slice(read.filled()),
+                }
                 continue;
             };
             if available.len() < header_len + payload_len {
@@ -359,6 +407,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                     Poll::Ready(Ok(())) => this.incoming.extend_from_slice(read.filled()),
                 }
                 continue;
+            }
+            if masked == this.mask_output {
+                return self.fail_poll("WebSocket peer used the wrong masking direction");
             }
             let start = this.incoming_pos;
             this.incoming_pos += header_len + payload_len;

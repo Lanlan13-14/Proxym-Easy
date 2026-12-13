@@ -280,8 +280,14 @@ pub struct VlessEncOutbound {
     /// Present only when the dialer speaks TLS before WebSocket or VLESS.
     #[serde(default)]
     pub tls: Option<VlessTlsOutbound>,
-    /// Send Xray command 3 (`v1.mux.cool`) instead of one target per connection.
-    /// UDP targets are rejected. The default is one TCP target per connection.
+    /// Send Xray command 3 (`v1.mux.cool`) and carry many targets over one
+    /// connection. TCP children are streams split at 8 KiB; UDP children carry
+    /// one whole datagram per frame with its own address, so a SOCKS UDP
+    /// association or a VLESS UDP stream works through Mux too.
+    ///
+    /// Limits: one carrier per outbound tag, at most 1024 children per
+    /// carrier, bounded queues, and a 60 second idle timeout with no children.
+    /// The default is one TCP target per connection.
     #[serde(default)]
     pub mux: bool,
 }

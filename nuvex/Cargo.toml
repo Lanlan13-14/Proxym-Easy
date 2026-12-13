@@ -51,6 +51,7 @@ h3 = { package = "nuvex-h3", path = "vendor/h3-0.0.8", default-features = false 
 h3-quinn = { package = "nuvex-h3-quinn", path = "vendor/h3-quinn-0.0.10", default-features = false }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "=0.26.11"
 
 [dev-dependencies]

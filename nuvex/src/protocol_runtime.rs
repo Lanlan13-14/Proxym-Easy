@@ -166,22 +166,32 @@ async fn serve_shadowsocks_udp(
     router: Router,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), RuntimeError> {
-    let mut peers = HashMap::<SocketAddr, shadowsocks::UdpCipher>::new();
+    // One cipher per client, owned only by this loop. It is kept for as long
+    // as the client is active, so its session id and packet counters are never
+    // reset while the same client may still reuse them.
+    let mut peers: HashMap<SocketAddr, (shadowsocks::UdpCipher, std::time::Instant)> =
+        HashMap::new();
+    let (mut pairs, mut replies) = crate::udp_runtime::Pairs::new();
     let mut buffer = vec![0u8; 65_535];
+    let mut sweep = crate::udp_runtime::sweep_interval();
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             received = socket.recv_from(&mut buffer) => {
                 let (size, peer) = received?;
                 if !peers.contains_key(&peer) {
-                    if peers.len() >= 4096 { continue; }
+                    if peers.len() >= crate::udp_runtime::MAX_SESSIONS {
+                        continue;
+                    }
                     let mut client_id = [0u8; 8];
                     let mut server_id = [0u8; 8];
                     rand::thread_rng().fill_bytes(&mut client_id);
                     rand::thread_rng().fill_bytes(&mut server_id);
-                    peers.insert(peer, shadowsocks::UdpCipher::new(method, &key, client_id, server_id)?);
+                    let cipher = shadowsocks::UdpCipher::new(method, &key, client_id, server_id)?;
+                    peers.insert(peer, (cipher, std::time::Instant::now()));
                 }
-                let cipher = peers.get_mut(&peer).expect("inserted");
+                let (cipher, last) = peers.get_mut(&peer).expect("just inserted");
+                *last = std::time::Instant::now();
                 let message = match cipher.decrypt(&buffer[..size], true, now_secs()) {
                     Ok(message) => message,
                     Err(error) => {
@@ -189,20 +199,87 @@ async fn serve_shadowsocks_udp(
                         continue;
                     }
                 };
-                let destination = Destination { host: message.target.host, port: message.target.port };
-                let outbound = router.select(&inbound, &destination).clone();
-                let mut remote = crate::open_udp_outbound_public(&outbound, &destination, &dns).await?;
-                remote.write(&message.payload).await?;
-                if let Some(response) = remote.read().await? {
+                let destination = Destination {
+                    host: message.target.host.clone(),
+                    port: message.target.port,
+                };
+                if !pairs.send(peer, &destination.host, destination.port, &message.payload) {
+                    let outbound = router.select(&inbound, &destination).clone();
+                    let dns = Arc::clone(&dns);
+                    pairs.open(
+                        peer,
+                        destination.host.clone(),
+                        destination.port,
+                        message.payload,
+                        move |host, port| dial_ss_udp(outbound, dns, host, port),
+                    );
+                }
+            }
+            reply = crate::udp_runtime::next_event(&mut replies, &mut sweep) => {
+                if let Some(reply) = reply {
+                    let Some((cipher, last)) = peers.get_mut(&reply.client) else {
+                        continue;
+                    };
+                    *last = std::time::Instant::now();
                     let salt = random_bytes(method.salt_len());
                     let nonce = random_bytes(24);
-                    let packet = cipher.encrypt_response(now_secs(), &destination.host, destination.port, &[], &response, &salt, &nonce)?;
-                    socket.send_to(&packet, peer).await?;
+                    match cipher.encrypt_response(
+                        now_secs(),
+                        &reply.host,
+                        reply.port,
+                        &[],
+                        &reply.payload,
+                        &salt,
+                        &nonce,
+                    ) {
+                        Ok(packet) => {
+                            let _ = socket.send_to(&packet, reply.client).await;
+                        }
+                        Err(error) => tracing::debug!(%error, "dropped Shadowsocks UDP reply"),
+                    }
+                } else {
+                    pairs.sweep();
+                    // A cipher is dropped only once the client has no live
+                    // pair and has been silent, so counters never restart
+                    // under a session id the client still expects.
+                    peers.retain(|peer, (_, last)| {
+                        pairs.keys().any(|(client, _, _)| client == peer)
+                            || last.elapsed() < crate::udp_runtime::IDLE
+                    });
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Dials one Shadowsocks UDP upstream for a pair.
+async fn dial_ss_udp(
+    outbound: crate::config::ShadowsocksOutbound,
+    dns: Arc<DnsClient>,
+    host: String,
+    port: u16,
+) -> Result<crate::udp_runtime::Uplink, String> {
+    let destination = Destination { host, port };
+    let link = connect_shadowsocks_udp(&outbound, &destination, &dns)
+        .await
+        .map_err(|error| error.to_string())?;
+    let crate::RemoteLink::ShadowsocksUdp {
+        socket,
+        cipher,
+        salt_len,
+        ..
+    } = link
+    else {
+        return Err("Shadowsocks UDP outbound was not established".into());
+    };
+    let server = socket.peer_addr().map_err(|error| error.to_string())?;
+    Ok(crate::udp_runtime::Uplink::Shadowsocks {
+        server,
+        local: Arc::new(socket),
+        cipher,
+        salt_len,
+    })
 }
 
 pub(crate) async fn connect_shadowsocks(
@@ -266,32 +343,6 @@ pub(crate) async fn connect_shadowsocks_udp(
         destination.port,
         method.salt_len(),
     ))
-}
-
-pub async fn relay_udp_shadowsocks(
-    local: &UdpSocket,
-    client: SocketAddr,
-    outbound: &ShadowsocksOutbound,
-    dns: &DnsClient,
-    host: &str,
-    port: u16,
-    payload: &[u8],
-) -> Result<(), RuntimeError> {
-    let destination = Destination {
-        host: host.to_owned(),
-        port,
-    };
-    let mut remote = connect_shadowsocks_udp(outbound, &destination, dns).await?;
-    remote.write(payload).await?;
-    if let Some(response) = remote.read().await? {
-        local
-            .send_to(
-                &crate::socks5::encode_udp_packet(host, port, &response),
-                client,
-            )
-            .await?;
-    }
-    Ok(())
 }
 
 pub async fn serve_hysteria2(
@@ -396,15 +447,78 @@ async fn relay_hysteria2_udp(
     dns: Arc<DnsClient>,
     router: Router,
 ) -> Result<(), RuntimeError> {
+    // One Hysteria2 UDP session maps to one target. Upstreams are keyed by
+    // that target and retained, so a reply for one target never blocks or
+    // gets consumed by another.
+    let (mut pairs, mut replies) = crate::udp_runtime::Pairs::new();
+    let session = association.session_id();
+    let session_addr =
+        std::net::SocketAddr::from(([0u8, 0, 0, 0], u16::try_from(session & 0xffff).unwrap_or(0)));
+    let mut sweep = crate::udp_runtime::sweep_interval();
     loop {
-        let datagram = association.recv().await?;
-        let (host, port) = hysteria2::split_host_port(&datagram.address)?;
-        let destination = Destination { host, port };
-        let outbound = router.select(&inbound, &destination).clone();
-        let mut remote = crate::open_udp_outbound_public(&outbound, &destination, &dns).await?;
-        remote.write(&datagram.data).await?;
-        if let Some(response) = remote.read().await? {
-            association.send(&response).await?;
+        tokio::select! {
+            datagram = association.recv() => {
+                let datagram = datagram?;
+                let (host, port) = hysteria2::split_host_port(&datagram.address)?;
+                if !pairs.send(session_addr, &host, port, &datagram.data) {
+                    let destination = Destination { host: host.clone(), port };
+                    let outbound = router.select(&inbound, &destination).clone();
+                    let dns = Arc::clone(&dns);
+                    pairs.open(
+                        session_addr,
+                        host.clone(),
+                        port,
+                        datagram.data,
+                        move |host, port| dial_udp_uplink(outbound, dns, host, port),
+                    );
+                }
+            }
+            reply = crate::udp_runtime::next_event(&mut replies, &mut sweep) => {
+                if let Some(reply) = reply {
+                    // `ServerUdp::send` addresses the session's own target.
+                    association.send(&reply.payload).await?;
+                } else {
+                    pairs.sweep();
+                }
+            }
+        }
+    }
+}
+
+/// Dials any supported UDP upstream for one pair. Framed transports are not
+/// reused across pairs because they carry a single fixed target.
+async fn dial_udp_uplink(
+    outbound: crate::config::Outbound,
+    dns: Arc<DnsClient>,
+    host: String,
+    port: u16,
+) -> Result<crate::udp_runtime::Uplink, String> {
+    let destination = Destination { host, port };
+    match &outbound {
+        crate::config::Outbound::Direct(_) => {
+            let address = dns
+                .resolve(&destination.host)
+                .await
+                .map_err(|error| format!("UDP DNS failed: {error}"))?
+                .into_iter()
+                .next()
+                .ok_or("DNS returned no UDP address")?;
+            let remote = UdpSocket::bind("0.0.0.0:0")
+                .await
+                .map_err(|error| error.to_string())?;
+            remote
+                .connect(std::net::SocketAddr::from((address, destination.port)))
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(crate::udp_runtime::Uplink::Direct(Arc::new(remote)))
+        }
+        crate::config::Outbound::Shadowsocks(remote) => {
+            dial_ss_udp(remote.clone(), dns, destination.host, destination.port).await
+        }
+        crate::config::Outbound::Hysteria2(_)
+        | crate::config::Outbound::Socks(_)
+        | crate::config::Outbound::VlessEnc(_) => {
+            Err("nested UDP upstream is not supported for this outbound".into())
         }
     }
 }
@@ -450,30 +564,4 @@ pub(crate) async fn connect_hysteria2_udp(
         destination.host.clone(),
         destination.port,
     ))
-}
-
-pub async fn relay_udp_hysteria2(
-    local: &UdpSocket,
-    client: SocketAddr,
-    outbound: &Hysteria2Outbound,
-    dns: &DnsClient,
-    host: &str,
-    port: u16,
-    payload: &[u8],
-) -> Result<(), RuntimeError> {
-    let destination = Destination {
-        host: host.to_owned(),
-        port,
-    };
-    let mut remote = connect_hysteria2_udp(outbound, &destination, dns).await?;
-    remote.write(payload).await?;
-    if let Some(response) = remote.read().await? {
-        local
-            .send_to(
-                &crate::socks5::encode_udp_packet(host, port, &response),
-                client,
-            )
-            .await?;
-    }
-    Ok(())
 }
