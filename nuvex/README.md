@@ -1,6 +1,6 @@
 # Nuvex
 
-Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。可选 DNS 服务端提供 UDP/TCP 监听并按 QTYPE 选择 DoH 上游；它仅在显式配置 `dns.server` 后启动。Shadowsocks 2017/2022、Hysteria2 和 VLESS ENC over WebSocket 已按各自官方报文接线，仓库 CI 已通过，但还没有与官方实现对端互操作的证据。SS2022 的 EIH 身份头尚未实现。Mihomo MRS 和 sing-box SRS 会保留逻辑表达式并拒绝不支持的谓词；规则 URL 会校验后发布缓存，刷新失败保留上一份。规则集与 DNS 服务端同样只有本仓库测试，没有外部对端验证。
+Nuvex 是基于 Rust 和 Tokio 的代理转换器，支持 SOCKS5、Shadowsocks 2017/2022、Hysteria2 和 Xray VLESS Encryption。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。可选 DNS 服务端提供 UDP/TCP 监听并按 QTYPE 选择 DoH 上游；它仅在显式配置 `dns.server` 后启动。Shadowsocks 2017/2022、Hysteria2 和 VLESS ENC over WebSocket 已按各自官方报文接线，仓库 CI 已通过，但还没有与官方实现对端互操作的证据。SS2022 的 EIH 身份头尚未实现。Mihomo MRS 和 sing-box SRS 会保留逻辑表达式并拒绝不支持的谓词；规则 URL 会校验后发布缓存，刷新失败保留上一份。规则集与 DNS 服务端同样只有本仓库测试，没有外部对端验证。
 
 安装后，在终端输入 **`nuvex-easy`**，即可进入统一管理界面。界面支持 **English、简体中文、繁体中文**，可完成安装、配置预览、ENC 入站生成与 URI 输出、配置编辑和校验、服务启动/停止/重启、状态、日志、升级与卸载。
 
@@ -9,7 +9,7 @@ Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。�
 | SOCKS5 | ✅ | ✅ | ✅ |
 | VLESS ENC | ✅ | ✅ | ✅ |
 
-`tests/matrix.rs` 对六种入站/出站组合分别进行 TCP 与 UDP 回环集成测试。SOCKS5 支持无认证、用户名/密码认证、`CONNECT`、`UDP ASSOCIATE`；VLESS ENC 支持 Xray 的 ML-KEM-768 + X25519 握手、记录层加密与 XUDP。**目标并非域名解析服务：SOCKS/VLESS 代理出站会透传目标域名；当前没有 DNS 入站、QTYPE 分流或远程规则集。**
+`tests/matrix.rs` 对六种入站/出站组合分别进行 TCP 与 UDP 回环集成测试。SOCKS5 支持无认证、用户名/密码认证、`CONNECT`、`UDP ASSOCIATE`；VLESS ENC 支持 Xray 的 ML-KEM-768 + X25519 握手、记录层加密与 XUDP。**目标并非域名解析服务：代理出站（SOCKS、VLESS ENC、Shadowsocks、Hysteria2）会透传目标域名。DNS 服务端（`dns.server`）和远程规则集都是可选功能，未配置时不启动。** Hysteria2 的单元测试包含本机证书的 TCP/UDP 回环转发；Shadowsocks 的单元测试是编解码往返测试，不涉及网络。二者都不在矩阵测试内。
 
 ## 一键部署
 
@@ -27,7 +27,7 @@ chmod +x deploy.sh
 sudo ./deploy.sh install
 ```
 
-脚本自动检测架构，下载对应的 musl Release，校验 `.sha256`，安装 Nuvex、`nuvex-easy`、配置样例、管理脚本和 systemd 服务。系统依赖：root、curl、tar、sha256sum、python3。指定版本可执行 `VERSION=nuvex-v1.0.0 sudo -E ./deploy.sh install`。
+脚本自动检测架构，下载对应的 musl Release，校验 `.sha256`，安装 Nuvex、`nuvex-easy`、配置样例、管理脚本和 systemd 服务。系统依赖：root、curl、tar、sha256sum、python3。指定版本可执行 `VERSION=nuvex-v1.0.1 sudo -E ./deploy.sh install`。
 
 安装后只需：
 
@@ -167,7 +167,7 @@ routing:
 | `dns.server.routes[].doh` | 当前路由使用的 HTTPS DoH 上游 URL |
 | `dns.server.routes[].bootstrap` | 连接该 DoH 主机所使用的上游 IP 地址，避免启动前递归解析 |
 | `dns.server.routes[].timeout_ms` / `retries` | 该上游 resolver 的请求超时与重试次数 |
-| `inbounds[].protocol` | `socks` 或 `vless-enc` |
+| `inbounds[].protocol` | `socks`、`vless-enc`、`shadowsocks` 或 `hysteria2` |
 | `inbounds[].tag` | 入站唯一标签，路由规则可引用 |
 | `inbounds[].listen` | 监听 IP |
 | `inbounds[].port` | 监听端口 |
@@ -178,9 +178,12 @@ routing:
 | `inbounds[].encryption` | 可选的 URI 客户端公钥串，由生成向导保存，供 `nuvex uri` 使用 |
 | `inbounds[].share_host` | 可选的分享地址，供 `nuvex uri` 复现 URI |
 | `inbounds[].remark` | 可选的节点备注，供 URI 使用 |
-| `inbounds[].network` | 当前仅支持 `tcp` |
+| `inbounds[].network` | VLESS ENC 支持 `tcp` 或 `ws`；`ws` 时必须同时设置以 `/` 开头的 `ws_path` |
+| `inbounds[].ws_path` | WebSocket 路径，仅 `network: ws` 时使用 |
+| `inbounds[].password` / `certificate` / `private_key` | Hysteria2 入站密码，以及 PEM 证书和私钥文件路径 |
+| `inbounds[].method` / `password` | Shadowsocks 入站加密方法与密码（SS2022 需为 base64 编码的 PSK） |
 | `inbounds[].outbound` | 此入站默认出站标签，形成一对一转发关系 |
-| `outbounds[].protocol` | `direct`、`socks` 或 `vless-enc` |
+| `outbounds[].protocol` | `direct`、`socks`、`vless-enc`、`shadowsocks` 或 `hysteria2` |
 | `outbounds[].tag` | 出站唯一标签 |
 | `outbounds[].address` / `port` | SOCKS5 或 VLESS ENC 上游地址和端口 |
 | `outbounds[].username` / `password` | 可选 SOCKS5 上游用户名/密码 |
@@ -199,13 +202,52 @@ routing:
 
 路由规则按声明顺序匹配，所有非空条件必须同时满足；未命中规则时使用该入站的 `outbound`。**不要用路由规则表达“一个入站多个并行协议转换”**：一个连接只会选择一个出站。
 
+## Shadowsocks 与 Hysteria2 示例
+
+```yaml
+inbounds:
+  - protocol: shadowsocks
+    tag: ss-in
+    listen: 0.0.0.0
+    port: 8388
+    method: 2022-blake3-aes-256-gcm   # 或 aes-256-gcm、chacha20-ietf-poly1305（SS2017）
+    password: BASE64_PSK              # SS2022：base64 编码的 32 字节密钥，可用 openssl rand -base64 32 生成
+    outbound: direct
+  - protocol: hysteria2
+    tag: hy2-in
+    listen: 0.0.0.0
+    port: 443
+    password: YOUR_PASSWORD
+    certificate: /etc/nuvex/tls/fullchain.pem   # PEM 证书文件路径
+    private_key: /etc/nuvex/tls/privkey.pem     # PEM 私钥文件路径
+    outbound: direct
+outbounds:
+  - protocol: shadowsocks
+    tag: ss-out
+    address: example.com
+    port: 8388
+    method: 2022-blake3-aes-256-gcm
+    password: BASE64_PSK
+  - protocol: hysteria2
+    tag: hy2-out
+    address: example.com
+    port: 443
+    password: YOUR_PASSWORD
+    server_name: example.com          # 必须与服务端证书的名称一致
+```
+
+- SS2017 的 `password` 可以是任意字符串，经 `EVP_BytesToKey(MD5)` 派生主密钥。SS2022 的 `password` 必须是长度正确的 base64 PSK，否则配置校验失败。
+- Shadowsocks 2022 的身份头（EIH）未实现，多用户 SS2022 配置不可用。
+- Hysteria2 出站只信任 Web PKI 根证书，配置中没有自定义 CA 字段。因此自签证书无法通过出站校验，需要使用由公共 CA 签发的证书。
+
 ## TCP / UDP 与协议范围
 
 - 当前出站 UDP 路径尚未做会话复用，也没有正式基准；现有集成测试是正确性检查，不代表吞吐结论。
 - SOCKS5 UDP 转发为目标数据报维护地址映射；Direct UDP 按目标创建转发资源。
 - VLESS ENC UDP 使用 `command = 2` 和 Xray 相同的 XUDP `LengthPacket`：每个 payload 前有 2 字节大端长度，仍承载于 VLESS TCP 连接。
 - VLESS ENC 握手实现 `native`、`xorpub`、`random`、1-RTT 与 0-RTT 票据；记录层使用 BLAKE3 派生密钥和 AES-256-GCM / ChaCha20-Poly1305。
-- 握手失败不降级明文。当前仅支持 `network: tcp`，未实现 `ws`、TLS、Vision flow、Mux 和标准 VLESS `none`。
+- 握手失败不降级明文。VLESS ENC 支持 `network: tcp` 和 `network: ws`（WebSocket 先建立，再在其上运行 VLESS ENC 记录流）。未实现 TLS、Vision flow、Mux 和标准 VLESS `none`。
+- Shadowsocks 2022 的身份头（EIH）未实现，多用户 SS2022 部署不可用。
 
 ## 开发与发布
 
@@ -215,6 +257,6 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked --bin nuvex -- --config config.example.yaml --check
 ```
 
-集成测试 `tests/matrix.rs` 会启动本地 TCP/UDP 目标与上游节点，逐条验证六种转换。
+集成测试 `tests/matrix.rs` 会启动本地 TCP/UDP 目标与上游节点，逐条验证 SOCKS5 与 VLESS ENC 之间的六种转换。Shadowsocks、Hysteria2 与 VLESS ENC over WebSocket 目前只有单元测试，没有矩阵测试或对端互操作测试。
 
 `nuvex-release.yml` 可通过 GitHub **Run workflow** 手动运行：`version` 填写 SemVer（例如 `1.0.1-rc.1` 或 `1.0.1`），`prerelease` 控制是否标为预发布，`target_sha` 可选指定待发布提交。工作流要求版本与 `Cargo.toml` 完全一致，两个架构均完成测试、Clippy、静态构建和打包后才上传 Release 资产。也可推送 `nuvex-v*` tag 触发同一构建和发布；含预发布后缀的 tag 自动标为预发布。
