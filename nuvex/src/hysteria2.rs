@@ -879,9 +879,10 @@ fn quic_transport() -> Arc<TransportConfig> {
     let _ = transport
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_STREAMS))
         // HTTP/3 needs three unidirectional streams (control, QPACK encoder,
-        // QPACK decoder). Zero here makes `h3::client::new` wait forever on
-        // `poll_open_send`, because the peer never grants the credit.
-        .max_concurrent_uni_streams(VarInt::from_u32(3))
+        // QPACK decoder) and h3 0.0.8 opens one more reserved grease stream.
+        // Zero here makes `h3::client::new` wait forever on `poll_open_send`,
+        // because the peer never grants the credit.
+        .max_concurrent_uni_streams(VarInt::from_u32(8))
         .datagram_receive_buffer_size(Some(MAX_UDP_SIZE * 32))
         .datagram_send_buffer_size(1024 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(10)))
@@ -1479,15 +1480,9 @@ async fn http3_authenticate_client(
     // blocked in `Connection::accept` (`server/connection.rs`
     // `poll_accept_request_stream_internal` polls the control stream first),
     // so `recv_response` never sees status 233 or the 404.
-    let (mut driver, mut sender) = timeout("http3 client setup", h3::client::new(quic))
+    let (driver, mut sender) = timeout("http3 client setup", h3::client::new(quic))
         .await?
         .map_err(h3_err)?;
-    // Grease is on by default and opens a fourth unidirectional stream. The
-    // transport grants exactly three (control, QPACK encoder, QPACK decoder),
-    // so the grease stream is refused and the peer closes the connection.
-    // `send_grease_stream_flag` is crate-private, so the public config is the
-    // switch `poll_control` reads.
-    driver.inner.config.send_grease = false;
     let driver = tokio::spawn(async move {
         let mut driver = driver;
         // `wait_idle` resolves with the connection error once the peer closes.
@@ -1628,8 +1623,6 @@ async fn drive_server(
     let mut http = timeout("http3 server setup", h3::server::Connection::new(quic))
         .await?
         .map_err(h3_err)?;
-    // Same three-stream budget as the client: skip the reserved grease stream.
-    http.inner.config.send_grease = false;
     let mut packet_ids = HashMap::<u32, u16>::new();
     let mut authenticated = false;
     loop {
