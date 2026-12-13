@@ -94,7 +94,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit};
 use aes::{Aes128, Aes256};
 use aes_gcm::aead::generic_array::GenericArray;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use base64::Engine as _;
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
@@ -283,7 +283,8 @@ fn blake3_derive(out_len: usize, psk: &[u8], salt: &[u8]) -> Vec<u8> {
 /// matches that encoding. TCP must keep using [`blake3_derive`] with the salt
 /// bytes unchanged.
 fn blake3_udp_session_key(out_len: usize, psk: &[u8], session_id: &[u8; 8]) -> Vec<u8> {
-    blake3_derive_material(out_len, &[psk, &session_id.to_be_bytes()])
+    let encoded = u64::from_be_bytes(*session_id).to_be_bytes();
+    blake3_derive_material(out_len, &[psk, &encoded])
 }
 
 fn blake3_derive_material(out_len: usize, parts: &[&[u8]]) -> Vec<u8> {
@@ -585,20 +586,6 @@ impl AeadCipher {
         };
         result.map_err(|_| "AEAD authentication failed".to_string())
     }
-
-    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        let mut buf = Vec::with_capacity(plaintext.len() + TAG_LEN);
-        buf.extend_from_slice(plaintext);
-        self.seal_in_place(nonce, &mut buf)?;
-        Ok(buf)
-    }
-
-    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-        let mut buf = Vec::with_capacity(ciphertext.len());
-        buf.extend_from_slice(ciphertext);
-        self.open_in_place(nonce, &mut buf)?;
-        Ok(buf)
-    }
 }
 
 fn stream_subkey(method: Method, key: &[u8], salt: &[u8]) -> Result<Vec<u8>, String> {
@@ -769,11 +756,6 @@ impl ChunkDecoder {
         let nonce = self.nonce.take_nonce()?;
         self.cipher.open_in_place(&nonce, &mut self.scratch)?;
         Ok(std::mem::take(&mut self.scratch))
-    }
-
-    fn fail(&mut self, err: String) -> Result<Vec<u8>, String> {
-        self.failed = true;
-        Err(err)
     }
 
     /// Decrypts every complete chunk currently buffered. Partial frames stay in `buf`.
@@ -1158,13 +1140,16 @@ impl Ss2017Decoder {
             }
         } else if !self.pending.is_empty() {
             let extra = std::mem::take(&mut self.pending);
-            self.inner
-                .as_mut()
-                .expect("armed")
-                .buf
-                .extend_from_slice(&extra);
+            let Some(dec) = self.inner.as_mut() else {
+                self.failed = true;
+                return Err("codec is not armed".to_string());
+            };
+            dec.buf.extend_from_slice(&extra);
         }
-        let dec = self.inner.as_mut().expect("armed");
+        let Some(dec) = self.inner.as_mut() else {
+            self.failed = true;
+            return Err("codec is not armed".to_string());
+        };
         let mut out = Vec::new();
         match dec.drain_chunks(&mut out) {
             Ok(()) => Ok(out),
@@ -1254,7 +1239,7 @@ impl TcpClientCodec {
             return Err("codec already failed".to_string());
         }
         match self.phase {
-            ClientPhase::Streaming => return Err("request already opened".to_string()),
+            ClientPhase::Streaming => Err("request already opened".to_string()),
             ClientPhase::Sip022Fresh => {
                 let wire = self.encoder.encode_client_request(
                     timestamp_secs,
@@ -1536,17 +1521,18 @@ impl TcpServerCodec {
             self.buf.clear();
         } else if !self.buf.is_empty() {
             let extra = std::mem::take(&mut self.buf);
-            self.decoder
-                .as_mut()
-                .expect("armed")
-                .buf
-                .extend_from_slice(&extra);
+            let Some(decoder) = self.decoder.as_mut() else {
+                self.failed = true;
+                return Err("codec is not armed".to_string());
+            };
+            decoder.buf.extend_from_slice(&extra);
         }
         let mut plain = Vec::new();
-        self.decoder
-            .as_mut()
-            .expect("armed")
-            .drain_chunks(&mut plain)?;
+        let Some(decoder) = self.decoder.as_mut() else {
+            self.failed = true;
+            return Err("codec is not armed".to_string());
+        };
+        decoder.drain_chunks(&mut plain)?;
         let (pending, request_salt) = match &mut self.phase {
             ServerPhase::Sip004NeedAddress {
                 pending,
@@ -1894,6 +1880,7 @@ impl UdpCipher {
     /// `nonce24` is required for `2022-blake3-chacha20-poly1305` (24 random bytes) and
     /// ignored otherwise. `salt` is required for SIP004 (key-length random bytes) and
     /// ignored for SIP022. Padding must be ≤ 900 bytes; SIP004 requires it empty.
+    #[allow(clippy::too_many_arguments)]
     pub fn encrypt_request(
         &mut self,
         timestamp_secs: u64,
@@ -1938,6 +1925,7 @@ impl UdpCipher {
     /// consuming a packet id, when a SIP022 server cipher has not learned one yet.
     /// Packet ids keep incrementing on the existing cipher; this never rebuilds
     /// the session key or restarts the counter.
+    #[allow(clippy::too_many_arguments)]
     pub fn encrypt_response(
         &mut self,
         timestamp_secs: u64,
@@ -1976,6 +1964,7 @@ impl UdpCipher {
         Ok(packet)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encrypt_packet(
         &mut self,
         from_client: bool,
@@ -2052,6 +2041,7 @@ impl UdpCipher {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encrypt_sip022_aes(
         &mut self,
         from_client: bool,
@@ -2100,6 +2090,7 @@ impl UdpCipher {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encrypt_sip022_chacha(
         &mut self,
         from_client: bool,
@@ -2756,11 +2747,11 @@ mod tests {
             let cipher = AeadCipher::new(method.aead_kind(), &sub).unwrap();
             let mut nonce = NonceCounter::new(NONCE_LEN);
             let mut wire = salt.clone();
-            wire.extend_from_slice(
-                &cipher
-                    .seal(&nonce.take_nonce().unwrap(), &0x4000u16.to_be_bytes())
-                    .unwrap(),
-            );
+            let mut body = 0x4000u16.to_be_bytes().to_vec();
+            cipher
+                .seal_in_place(&nonce.take_nonce().unwrap(), &mut body)
+                .unwrap();
+            wire.extend_from_slice(&body);
             let mut dec = Ss2017Decoder::new(legacy, &key).unwrap();
             assert!(dec.decode(legacy, &wire).is_err());
             assert!(dec.decode(legacy, &[]).is_err());
@@ -2930,16 +2921,20 @@ mod tests {
     }
 
     /// shadowsocks-crypto 0.8 derives the AES UDP session key from
-    /// `psk || session_id.to_be_bytes()` (see `BytesMut::put_u64`). A key derived
-    /// from the raw session-id bytes must not open the same packet.
+    /// `psk || session_id.to_be_bytes()` (see `BytesMut::put_u64`). The same
+    /// integer written little-endian must not open the packet.
     #[test]
     fn aes_udp_session_key_uses_big_endian_session_id() {
         let method = Method::Aes128Gcm2022;
         let key = [0x11u8; 16];
-        let session = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let session_id = 0x0102_0304_0506_0708u64;
+        let session = session_id.to_be_bytes();
         let official = blake3_udp_session_key(method.key_len(), &key, &session);
-        let raw = blake3_derive(method.key_len(), &key, &session);
-        assert_ne!(official, raw, "endianness must change the derived key");
+        let opposite = blake3_derive(method.key_len(), &key, &session_id.to_le_bytes());
+        assert_ne!(
+            official, opposite,
+            "the big-endian integer encoding must differ from little-endian"
+        );
         assert_eq!(official.len(), 16);
 
         let mut client = UdpCipher::new(method, &key, session, [9u8; 8]).unwrap();
@@ -2958,7 +2953,7 @@ mod tests {
         good.open_in_place(&nonce, &mut body).unwrap();
         assert!(body.ends_with(b"ping"));
 
-        let wrong = AeadCipher::new(method.aead_kind(), &raw).unwrap();
+        let wrong = AeadCipher::new(method.aead_kind(), &opposite).unwrap();
         let mut rejected = packet[16..].to_vec();
         assert!(wrong.open_in_place(&nonce, &mut rejected).is_err());
     }

@@ -286,7 +286,7 @@ fn event_loop(
             continue;
         }
         if app.input.is_some() {
-            let old_input = app.input.as_ref().map(|input| input.value.as_str());
+            let old_input = app.input.as_ref().map(|input| input.value.clone());
             match key.code {
                 KeyCode::Esc => {
                     app.input = None;
@@ -309,7 +309,7 @@ fn event_loop(
                 }
                 _ => {}
             }
-            app.dirty |= app.input.as_ref().map(|input| input.value.as_str()) != old_input;
+            app.dirty |= app.input.as_ref().map(|input| input.value.clone()) != old_input;
             if app.dirty {
                 terminal.draw(|frame| draw(frame, app))?;
                 app.dirty = false;

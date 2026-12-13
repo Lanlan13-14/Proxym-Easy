@@ -41,7 +41,7 @@ pub enum RuleSourceError {
 }
 
 /// Which binary container a blob claims to be, after magic detection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RuleFormatKind {
     /// Mihomo MRS: `MRS\x01` followed by a Zstandard frame.
     Mrs,

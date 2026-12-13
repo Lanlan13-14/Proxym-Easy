@@ -146,11 +146,11 @@ async fn handle_socks(
         port: request.port,
     };
     let outbound = router.select(&inbound, &destination).clone();
-    match open_outbound(&outbound, &destination, &dns).await {
+    match open_outbound_public(&outbound, &destination, &dns).await {
         Ok(remote) => {
             let bound = client.local_addr()?;
             socks5::reply_success(&mut client, bound).await?;
-            relay(ClientSide::Plain(client), remote).await?;
+            relay(ClientSide::Plain::<tokio::net::TcpStream>(client), remote).await?;
         }
         Err(error) => {
             let _ = socks5::reply_failure(&mut client).await;
@@ -200,11 +200,11 @@ where
     };
     let outbound = router.select(&inbound, &destination).clone();
     let mut remote = if request.command == vless_enc::COMMAND_UDP {
-        open_udp_outbound(&outbound, &destination, &dns)
+        open_udp_outbound_public(&outbound, &destination, &dns)
             .await
             .map_err(|e| format!("open UDP outbound: {e}"))?
     } else {
-        open_outbound(&outbound, &destination, &dns).await?
+        open_outbound_public(&outbound, &destination, &dns).await?
     };
     debug!(address=%request.address, port=request.port, command=request.command, "accepted VLESS request");
     session
@@ -1100,15 +1100,23 @@ pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Sen
         let udp_routes = Arc::clone(&routes);
         tasks.push(tokio::spawn(async move {
             tokio::select! {
-                result = dns_server::serve_udp(listen, udp_routes) => result.map_err(|e| e.to_string()),
-                _ = udp_shutdown.changed() => Ok(()),
+                result = dns_server::serve_udp(listen, udp_routes) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "DNS UDP listener stopped");
+                    }
+                }
+                _ = udp_shutdown.changed() => {}
             }
         }));
         let mut tcp_shutdown = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {
             tokio::select! {
-                result = dns_server::serve_tcp(listen, routes) => result.map_err(|e| e.to_string()),
-                _ = tcp_shutdown.changed() => Ok(()),
+                result = dns_server::serve_tcp(listen, routes) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "DNS TCP listener stopped");
+                    }
+                }
+                _ = tcp_shutdown.changed() => {}
             }
         }));
     }

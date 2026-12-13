@@ -1,7 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -161,7 +160,7 @@ impl RuleSourceCache {
         body: &[u8],
         now_unix: u64,
     ) -> RuleSourceResult<bool> {
-        let format = detect_format(body)?;
+        let format = crate::rule_sources::fetch::identify_format(config, body)?;
         self.replace(config, format, body, now_unix)
     }
 

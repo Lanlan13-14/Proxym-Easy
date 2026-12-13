@@ -139,11 +139,7 @@ fn domain_matches(host: &str, pattern: &str) -> bool {
 }
 
 fn eq_ascii_ignore_case(left: &str, right: &str) -> bool {
-    left.len() == right.len()
-        && left
-            .bytes()
-            .zip(right.bytes())
-            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+    left.eq_ignore_ascii_case(right)
 }
 
 fn matches_ip(expected: &str, actual: IpAddr) -> bool {
@@ -205,6 +201,7 @@ mod tests {
                 }),
             ],
             routing: crate::config::Routing {
+                rule_sets: Vec::new(),
                 rules: vec![Rule {
                     inbound: vec!["socks".into()],
                     domain: vec!["example.com".into()],

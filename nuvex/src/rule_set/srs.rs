@@ -1,3 +1,5 @@
+use super::RuleSet;
+
 pub(crate) fn parse_srs(bytes: &[u8]) -> Result<RuleSet, String> {
     use flate2::read::ZlibDecoder;
     use std::io::Read;
@@ -5,7 +7,7 @@ pub(crate) fn parse_srs(bytes: &[u8]) -> Result<RuleSet, String> {
         return Err("invalid SRS magic".into());
     }
     let version = bytes[3];
-    let mut decoder = ZlibDecoder::new(&bytes[4..]);
+    let decoder = ZlibDecoder::new(&bytes[4..]);
     let mut payload = Vec::new();
     decoder
         .take(super::max_decompressed() as u64 + 1)

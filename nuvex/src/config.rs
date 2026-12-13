@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::shadowsocks;
-use crate::vless_enc::{self, EncError};
+use crate::vless_enc;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -340,8 +340,8 @@ impl Config {
                     )
                 }
                 Inbound::Shadowsocks(v) => {
-                    let method = shadowsocks::Method::parse(&v.method)
-                        .map_err(|error| ConfigError::Invalid(error))?;
+                    let method =
+                        shadowsocks::Method::parse(&v.method).map_err(ConfigError::Invalid)?;
                     if v.password.is_empty() {
                         return Err(invalid(format!("{}: password is required", v.tag)));
                     }
@@ -484,8 +484,8 @@ impl Config {
                     }
                 }
                 Outbound::Shadowsocks(v) => {
-                    let method = shadowsocks::Method::parse(&v.method)
-                        .map_err(|error| ConfigError::Invalid(error))?;
+                    let method =
+                        shadowsocks::Method::parse(&v.method).map_err(ConfigError::Invalid)?;
                     if v.address.is_empty() || v.port == 0 || v.password.is_empty() {
                         return Err(ConfigError::Invalid(format!(
                             "{tag}: invalid Shadowsocks endpoint or password"
@@ -674,7 +674,7 @@ fn check_auth(auth: &SocksAuth) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn invalid(error: EncError) -> ConfigError {
+fn invalid(error: impl ToString) -> ConfigError {
     ConfigError::Invalid(error.to_string())
 }
 

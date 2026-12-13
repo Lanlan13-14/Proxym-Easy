@@ -1,3 +1,5 @@
+use super::RuleSet;
+
 pub(crate) fn parse_mrs(bytes: &[u8]) -> Result<RuleSet, String> {
     use std::io::Read;
     if bytes.len() < 4 || bytes[0..4] != [0x28, 0xb5, 0x2f, 0xfd] {

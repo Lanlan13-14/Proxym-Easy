@@ -244,9 +244,6 @@ impl<'a> Cursor<'a> {
     pub(super) fn be_u16(&mut self) -> Result<u16, String> {
         Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
     }
-    pub(super) fn be_u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
-    }
     pub(super) fn be_u64(&mut self) -> Result<u64, String> {
         Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
     }
@@ -267,10 +264,6 @@ pub(super) fn cap_count(value: u64) -> Result<usize, String> {
 pub(super) fn max_decompressed() -> usize {
     MAX_DECOMPRESSED
 }
-pub(super) fn max_logical_depth() -> usize {
-    MAX_LOGICAL_DEPTH
-}
-
 pub(super) fn decode_srs(data: &[u8], version: u8) -> Result<RuleSet, String> {
     if version != 5 {
         return Err(format!("unsupported SRS version {version}"));
@@ -691,32 +684,40 @@ fn add_ip_range_owned(from: &[u8], to: &[u8]) -> Result<Vec<Cidr>, String> {
     let end = address_to_u128(to);
     let bits = (from.len() * 8) as u32;
     let mut out = Vec::new();
-    while start <= end {
+    loop {
         let span = if start == 0 {
             bits
         } else {
             start.trailing_zeros().min(bits)
         };
-        let max = if span == 128 {
-            u128::MAX
+        // `1u128 << 128` panics, and `u128::MAX - start + 1` overflows when
+        // `start` is 0. A 128-bit aligned block is the whole space, so it
+        // covers `end` exactly when `start` is 0 and `end` is `u128::MAX`.
+        let covers_through_end = if span == 128 {
+            start == 0 && end == u128::MAX
         } else {
-            (1u128 << span) - 1
+            end - start >= (1u128 << span) - 1
         };
-        let size_bits = if end - start >= max {
+        let size_bits = if start == end {
+            0
+        } else if covers_through_end {
             span
         } else {
             (end - start + 1).ilog2()
         };
         let prefix = u8::try_from(bits - size_bits).unwrap();
         out.push(make_cidr(from.len(), start, prefix)?);
-        let covered = 1u128 << size_bits;
-        if start > u128::MAX - covered {
-            break;
-        }
-        start += covered;
         if out.len() > MAX_ITEMS {
             return Err("IP range expands beyond limit".into());
         }
+        // Stop only when this block includes `end`. An aligned block can be
+        // smaller than its alignment (`0.0.0.0/32` has span 32 and size 0) and
+        // must still advance. `size_bits == 128` is the whole u128 space, whose
+        // length cannot be shifted into a u128.
+        if size_bits == 128 || end - start == (1u128 << size_bits) - 1 {
+            break;
+        }
+        start += 1u128 << size_bits;
     }
     Ok(out)
 }
@@ -819,9 +820,6 @@ mod tests {
         let key = domain.iter().rev().copied().collect::<Vec<_>>();
         succinct_keys(std::slice::from_ref(&key))
     }
-    fn matcher_raw(key: &[u8]) -> Vec<u8> {
-        succinct_keys(std::slice::from_ref(key))
-    }
     fn succinct_keys(keys: &[Vec<u8>]) -> Vec<u8> {
         let mut keys = keys.to_vec();
         keys.sort();
@@ -874,6 +872,42 @@ mod tests {
         for word in words {
             out.extend(word.to_be_bytes());
         }
+        out
+    }
+    /// MRS `DomainSet.WriteBin` stores version 1, both bitmaps, and the label
+    /// length as big-endian `int64`s. SRS uses version 0 and varint counts, so
+    /// an SRS matcher blob is not a valid MRS domain set.
+    fn mrs_domain_set(domain: &[u8]) -> Vec<u8> {
+        let srs = matcher_key(domain);
+        let mut cursor = Cursor::new(&srs);
+        let version = cursor.byte().unwrap();
+        assert_eq!(version, 0, "SRS domain matcher version");
+        let leaves = read_u64_slice(&mut cursor).unwrap();
+        let bitmap = read_u64_slice(&mut cursor).unwrap();
+        let labels = cursor.sized_bytes(MAX_ITEMS).unwrap().to_vec();
+        assert_eq!(cursor.remaining(), 0);
+        let mut out = vec![1];
+        out.extend(fixed_u64_slice(&leaves));
+        out.extend(fixed_u64_slice(&bitmap));
+        out.extend((labels.len() as u64).to_be_bytes());
+        out.extend(labels);
+        out
+    }
+    fn fixed_u64_slice(words: &[u64]) -> Vec<u8> {
+        let mut out = (words.len() as u64).to_be_bytes().to_vec();
+        for word in words {
+            out.extend(word.to_be_bytes());
+        }
+        out
+    }
+    /// Mihomo writes every range endpoint with `netip.Addr.As16`. IPv4 becomes
+    /// the mapped form `::ffff:0:0/96`; sixteen zero bytes are IPv6 `::`, not
+    /// `0.0.0.0`.
+    fn mrs_mapped_v4(octets: [u8; 4]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[10] = 0xff;
+        out[11] = 0xff;
+        out[12..].copy_from_slice(&octets);
         out
     }
 
@@ -1084,12 +1118,11 @@ mod tests {
 
     #[test]
     fn mrs_domain_and_ip_behaviors_keep_their_predicates() {
-        let trie = succinct_keys(&[b"example.com".iter().rev().copied().collect()]);
         let mut domain = b"MRS\x01".to_vec();
         domain.push(0);
         domain.extend(1u64.to_be_bytes());
         domain.extend(0u64.to_be_bytes());
-        domain.extend(&trie[1..]);
+        domain.extend(mrs_domain_set(b"example.com"));
         let set = RuleSet::parse(RuleSetFormat::Mrs, &zstd_mrs(&domain)).unwrap();
         assert!(set.matches("example.com", None, 9));
         assert!(!set.matches("example.org", None, 9));
@@ -1100,16 +1133,86 @@ mod tests {
         ip.extend(0u64.to_be_bytes());
         ip.push(1);
         ip.extend(1u64.to_be_bytes());
-        let mut from = [0u8; 16];
-        from[12..].copy_from_slice(&[192, 0, 2, 1]);
-        let mut to = [0u8; 16];
-        to[12..].copy_from_slice(&[192, 0, 2, 1]);
+        let from = mrs_mapped_v4([192, 0, 2, 1]);
         ip.extend(from);
-        ip.extend(to);
+        ip.extend(from);
         let set = RuleSet::parse(RuleSetFormat::Mrs, &zstd_mrs(&ip)).unwrap();
         assert!(set.matches_ip("192.0.2.1".parse().unwrap()));
         assert!(!set.matches_ip("192.0.2.2".parse().unwrap()));
         assert!(!set.matches_domain("192.0.2.1"));
+        // Sixteen zero bytes are not the IPv4-mapped prefix, so they stay IPv6.
+        let mut bare = b"MRS\x01".to_vec();
+        bare.push(1);
+        bare.extend(1u64.to_be_bytes());
+        bare.extend(0u64.to_be_bytes());
+        bare.push(1);
+        bare.extend(1u64.to_be_bytes());
+        let mut bare_addr = [0u8; 16];
+        bare_addr[15] = 1;
+        bare.extend(bare_addr);
+        bare.extend(bare_addr);
+        let set = RuleSet::parse(RuleSetFormat::Mrs, &zstd_mrs(&bare)).unwrap();
+        assert!(!set.matches_ip("0.0.0.1".parse().unwrap()));
+        assert!(set.matches_ip("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ip_ranges_cover_the_whole_address_space_without_shifting_128() {
+        let one = add_ip_range_owned(&[0, 0, 0, 0], &[0, 0, 0, 0]).unwrap();
+        assert_eq!(
+            one,
+            vec![Cidr {
+                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix: 32,
+            }]
+        );
+        let all_v4 = add_ip_range_owned(&[0, 0, 0, 0], &[255, 255, 255, 255]).unwrap();
+        assert_eq!(
+            all_v4,
+            vec![Cidr {
+                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix: 0,
+            }]
+        );
+        let all_v6 = add_ip_range_owned(&[0u8; 16], &[0xff; 16]).unwrap();
+        assert_eq!(
+            all_v6,
+            vec![Cidr {
+                addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                prefix: 0,
+            }]
+        );
+        let top = add_ip_range_owned(&[0xff; 16], &[0xff; 16]).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].prefix, 128);
+        assert!(top[0].contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()));
+        assert!(!top[0].contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe".parse().unwrap()));
+        // The last aligned block of ::/1 ends at the top of the space.
+        let mut half = [0u8; 16];
+        half[0] = 0x80;
+        let upper = add_ip_range_owned(&half, &[0xff; 16]).unwrap();
+        assert_eq!(
+            upper,
+            vec![Cidr {
+                addr: "8000::".parse().unwrap(),
+                prefix: 1,
+            }]
+        );
+        // 0.0.0.1 through 0.0.0.3 is not one aligned block: /32 then /31.
+        let split = add_ip_range_owned(&[0, 0, 0, 1], &[0, 0, 0, 3]).unwrap();
+        assert_eq!(
+            split,
+            vec![
+                Cidr {
+                    addr: "0.0.0.1".parse().unwrap(),
+                    prefix: 32,
+                },
+                Cidr {
+                    addr: "0.0.0.2".parse().unwrap(),
+                    prefix: 31,
+                },
+            ]
+        );
     }
 
     #[test]

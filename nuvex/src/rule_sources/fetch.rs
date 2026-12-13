@@ -112,7 +112,10 @@ fn validated_container(config: &RuleSourceConfig, body: &[u8]) -> RuleSourceResu
     Ok(format)
 }
 
-fn identify_format(config: &RuleSourceConfig, body: &[u8]) -> RuleSourceResult<RuleFormatKind> {
+pub(crate) fn identify_format(
+    config: &RuleSourceConfig,
+    body: &[u8],
+) -> RuleSourceResult<RuleFormatKind> {
     let found = if body.starts_with(SRS_MAGIC) {
         RuleFormatKind::Srs
     } else if body.starts_with(MRS_MAGIC) {
@@ -278,9 +281,7 @@ fn origin_form(url: &Url) -> RuleSourceResult<String> {
         }
         tail
     } else {
-        let end = after
-            .find(|character: char| character == '/' || character == '?')
-            .unwrap_or(after.len());
+        let end = after.find(['/', '?']).unwrap_or(after.len());
         &after[end..]
     };
     let target = if path.is_empty() {
@@ -354,12 +355,10 @@ fn connect_host(host: &str, port: u16) -> RuleSourceResult<TcpStream> {
         .to_socket_addrs()
         .map_err(|error| RuleSourceError::Cache(format!("cannot resolve {host}: {error}")))?;
     let mut last_error = None;
-    let mut tried = 0usize;
-    for address in addresses {
+    for (tried, address) in addresses.enumerate() {
         if tried == MAX_CONNECT_ATTEMPTS {
             break;
         }
-        tried += 1;
         match TcpStream::connect_timeout(&address, TIMEOUT) {
             Ok(stream) => {
                 stream
@@ -388,13 +387,14 @@ fn https_roundtrip(
     use quinn::rustls::pki_types::ServerName;
     use quinn::rustls::{ClientConfig, ClientConnection, RootCertStore, Stream};
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder_with_provider(Arc::new(
-        quinn::rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-    .map_err(|error| RuleSourceError::Cache(error.to_string()))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // Same ring provider as the QUIC stack. See hysteria2::ring_provider.
+    #[allow(deprecated)]
+    let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+        .map_err(|error| RuleSourceError::Cache(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let name = ServerName::try_from(host.to_owned())
         .map_err(|_| RuleSourceError::InvalidUrl(format!("invalid TLS name {host}")))?;
     let mut connection = ClientConnection::new(Arc::new(config), name)

@@ -225,14 +225,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         Ok(Self::new(stream, false))
     }
 
-    fn queue_binary(self: Pin<&mut Self>, bytes: &[u8]) -> Result<(), String> {
-        let this = self.get_mut();
-        let mask = this.mask_output.then(|| {
+    fn queue_binary(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mask = self.mask_output.then(|| {
             let mut value = [0u8; 4];
             rand::thread_rng().fill_bytes(&mut value);
             value
         });
-        this.write_buffer
+        self.write_buffer
             .extend_from_slice(&encode_frame(0x2, bytes, mask)?);
         Ok(())
     }
@@ -240,7 +239,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
     fn poll_read(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
@@ -275,11 +274,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Err(error) = self.as_mut().queue_binary(bytes) {
+        if let Err(error) = self.as_mut().get_mut().queue_binary(bytes) {
             return Poll::Ready(Err(io::Error::other(error)));
         }
         self.poll_flush(context).map_ok(|_| bytes.len())
@@ -307,7 +306,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let this = self.get_mut();
         let close = encode_frame(0x8, &[], None).expect("empty close frame");
         this.write_buffer.extend_from_slice(&close);
-        match Pin::new(this).poll_flush(context) {
+        match Pin::new(&mut *this).poll_flush(context) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.stream).poll_shutdown(context),
             other => other,
         }
@@ -316,7 +315,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     fn poll_next_message(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<io::Result<Option<Vec<u8>>>> {
         loop {
@@ -377,7 +376,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             match opcode {
                 0x8 => return Poll::Ready(Ok(None)),
                 0x9 => {
-                    if let Err(error) = self.as_mut().queue_control(0xA, &payload) {
+                    if let Err(error) = self.as_mut().get_mut().queue_control(0xA, &payload) {
                         return Poll::Ready(Err(io::Error::other(error)));
                     }
                 }
@@ -408,14 +407,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         }
     }
 
-    fn queue_control(self: Pin<&mut Self>, opcode: u8, payload: &[u8]) -> Result<(), String> {
-        let this = self.get_mut();
-        let mask = this.mask_output.then(|| {
+    fn queue_control(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mask = self.mask_output.then(|| {
             let mut value = [0u8; 4];
             rand::thread_rng().fill_bytes(&mut value);
             value
         });
-        this.write_buffer
+        self.write_buffer
             .extend_from_slice(&encode_frame(opcode, payload, mask)?);
         Ok(())
     }

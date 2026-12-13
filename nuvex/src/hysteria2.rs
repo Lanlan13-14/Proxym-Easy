@@ -280,7 +280,7 @@ pub fn random_padding(min: usize, max: usize) -> Vec<u8> {
 
 fn rand_u64() -> u64 {
     let mut bytes = [0u8; 8];
-    if getrandom::getrandom(&mut bytes).is_err() {
+    if rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes).is_err() {
         let ticks = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos() as u64)
@@ -882,6 +882,11 @@ fn quic_transport() -> Arc<TransportConfig> {
 }
 
 fn ring_provider() -> Arc<CryptoProvider> {
+    // rustls 0.23 marks the ring provider deprecated because it has no
+    // post-quantum key exchange. Hysteria2 still needs this provider: the
+    // locked quinn 0.11 build is configured with rustls-ring, and switching
+    // the TLS stack is outside this protocol change.
+    #[allow(deprecated)]
     Arc::new(quinn::rustls::crypto::ring::default_provider())
 }
 
@@ -1422,7 +1427,6 @@ pub async fn connect_client(
             tracing::debug!(%error, "hysteria2 client udp loop ended");
         }
     });
-    let _ = send.finish();
     Ok(Hy2Client { inner })
 }
 
@@ -1457,9 +1461,8 @@ async fn http3_authenticate_client(
     // carries no body; a masquerade page may.
     while stream.recv_data().await.map_err(h3_err)?.is_some() {}
     let fields = header_fields(response.headers());
-    auth_response_from_fields(&fields).map_err(|error| {
+    auth_response_from_fields(&fields).inspect_err(|_| {
         connection.close(VarInt::from_u32(CLOSE_PROTOCOL_ERROR as u32), b"auth");
-        error
     })
 }
 
@@ -1643,7 +1646,7 @@ where
 
 async fn serve_tcp(
     inner: Arc<ServerInner>,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: RecvStream,
 ) -> Hy2Result<()> {
     let (kind, payload) = read_msg(&mut recv, MAX_ADDRESS_LENGTH + MAX_PADDING_LENGTH + 32).await?;
@@ -1689,7 +1692,7 @@ async fn dispatch_udp(inner: &ServerInner, message: UdpMessage) -> Hy2Result<()>
         }
         session.defragger.feed(message)?
     };
-    if let Some((tx, rx)) = created {
+    if let Some((_tx, rx)) = created {
         let association = ServerUdp {
             session_id,
             host,
@@ -1737,7 +1740,7 @@ async fn send_datagram(
     let max_size = connection
         .max_datagram_size()
         .unwrap_or(MAX_DATAGRAM_FRAME_SIZE);
-    let max_size = max_size.min(MAX_DATAGRAM_FRAME_SIZE).max(1);
+    let max_size = max_size.clamp(1, MAX_DATAGRAM_FRAME_SIZE);
     let mut message = UdpMessage {
         session_id: datagram.session_id,
         packet_id: 0,
@@ -1791,7 +1794,7 @@ mod tests {
     #[test]
     fn tcp_request_round_trip_uses_official_varint_layout() {
         let frame = encode_tcp_request(&request("example.com:443", b"abcd")).unwrap();
-        assert_eq!(&frame[..2], &[0x44, 0x01]; "0x401 is a two-byte varint");
+        assert_eq!(&frame[..2], &[0x44, 0x01], "0x401 is a two-byte varint");
         let decoded = decode_tcp_request(&frame).unwrap();
         assert_eq!(decoded.address, "example.com:443");
         assert_eq!(decoded.padding, b"abcd");
@@ -1911,7 +1914,7 @@ mod tests {
     #[test]
     fn auth_headers_round_trip_status_233() {
         let request = AuthRequest {
-            auth: "pw",
+            auth: "pw".to_owned(),
             rx: 0,
             padding: b"pad".to_vec(),
         };
@@ -1928,12 +1931,7 @@ mod tests {
             padding: b"ok".to_vec(),
         };
         let fields = decode_field_section(&encode_auth_response_headers(&response)).unwrap();
-        assert_eq!(
-            auth_response_from_fields(&fields).unwrap().udp_enabled,
-            true
-        );
-        let mut denied = encode_auth_response_headers(&response);
-        let _ = denied;
+        assert!(auth_response_from_fields(&fields).unwrap().udp_enabled);
         let wrong = AuthResponse {
             udp_enabled: false,
             rx: 0,

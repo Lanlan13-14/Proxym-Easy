@@ -62,20 +62,22 @@ impl DnsClient {
             parsed.port().unwrap_or(443),
             parsed.host_str().unwrap().into(),
             true,
-        )
-        .into_iter()
-        .map(|mut server| {
-            server.http_endpoint = Some(format!(
-                "{}{}",
-                parsed.path(),
-                parsed
-                    .query()
-                    .map(|query| format!("?{query}"))
-                    .unwrap_or_default()
-            ));
-            server
-        })
-        .collect::<Vec<_>>();
+        );
+        let name_servers = name_servers
+            .iter()
+            .cloned()
+            .map(|mut server| {
+                server.http_endpoint = Some(format!(
+                    "{}{}",
+                    parsed.path(),
+                    parsed
+                        .query()
+                        .map(|query| format!("?{query}"))
+                        .unwrap_or_default()
+                ));
+                server
+            })
+            .collect::<Vec<_>>();
         if name_servers.is_empty() {
             return Err(DnsError::Url("no valid DoH bootstrap IP addresses".into()));
         }

@@ -124,9 +124,7 @@ pub fn validate_http_url(url: &str) -> RuleSourceResult<()> {
     if rest.is_empty() || rest.starts_with('/') {
         return Err(RuleSourceError::InvalidUrl(format!("{url:?} has no host")));
     }
-    let authority_end = rest
-        .find(|character| character == '/' || character == '?')
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.contains('@') {
         return Err(RuleSourceError::InvalidUrl(format!(

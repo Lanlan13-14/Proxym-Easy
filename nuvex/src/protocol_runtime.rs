@@ -205,7 +205,7 @@ async fn serve_shadowsocks_udp(
     Ok(())
 }
 
-pub async fn connect_shadowsocks(
+pub(crate) async fn connect_shadowsocks(
     outbound: &ShadowsocksOutbound,
     destination: &Destination,
     dns: &DnsClient,
@@ -237,7 +237,7 @@ pub async fn connect_shadowsocks(
         .unwrap_or_else(|| "Shadowsocks outbound is unreachable".into()))
 }
 
-pub async fn connect_shadowsocks_udp(
+pub(crate) async fn connect_shadowsocks_udp(
     outbound: &ShadowsocksOutbound,
     destination: &Destination,
     dns: &DnsClient,
@@ -254,6 +254,7 @@ pub async fn connect_shadowsocks_udp(
     socket
         .connect(SocketAddr::from((address, outbound.port)))
         .await?;
+    let mut client_id = [0u8; 8];
     let mut server_id = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut client_id);
     rand::thread_rng().fill_bytes(&mut server_id);
@@ -333,11 +334,7 @@ async fn accept_hysteria2(
 ) -> Result<(), RuntimeError> {
     loop {
         match connection.accept().await? {
-            hysteria2::Accepted::Tcp {
-                host,
-                port,
-                mut stream,
-            } => {
+            hysteria2::Accepted::Tcp { host, port, stream } => {
                 let dns = Arc::clone(&dns);
                 let router = router.clone();
                 let inbound = inbound.clone();
@@ -431,7 +428,7 @@ async fn connect_hysteria2_client(
     .await?)
 }
 
-pub async fn connect_hysteria2(
+pub(crate) async fn connect_hysteria2(
     outbound: &Hysteria2Outbound,
     destination: &Destination,
     dns: &DnsClient,
@@ -441,7 +438,7 @@ pub async fn connect_hysteria2(
     Ok(crate::RemoteLink::hysteria2(stream))
 }
 
-pub async fn connect_hysteria2_udp(
+pub(crate) async fn connect_hysteria2_udp(
     outbound: &Hysteria2Outbound,
     destination: &Destination,
     dns: &DnsClient,

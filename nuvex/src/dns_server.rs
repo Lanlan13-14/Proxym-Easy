@@ -242,13 +242,15 @@ async fn answer(request: &Message, routes: &[DnsRoute]) -> Message {
                 }) => {
                     response.set_response_code(*response_code);
                     if let Some(soa) = soa {
-                        response.add_name_server((**soa).clone().into());
+                        response.add_name_server(soa.as_ref().clone().into_record_of_rdata());
                     }
                     if let Some(authorities) = authorities {
                         response.add_name_servers(authorities.iter().cloned());
                     }
                 }
-                _ => response.set_response_code(ResponseCode::ServFail),
+                _ => {
+                    response.set_response_code(ResponseCode::ServFail);
+                }
             },
             Err(_) => {
                 response.set_response_code(ResponseCode::ServFail);
