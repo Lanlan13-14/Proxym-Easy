@@ -266,12 +266,9 @@ impl Pairs {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.queues.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.queues.is_empty()
     }
 
     /// Every live `(client, host, port)` key.
@@ -340,18 +337,15 @@ impl Pairs {
                 }
             };
             let mut buffer = vec![0u8; 65_535];
-            let mut first = Some(first);
-            // One mutable borrow at a time: the queued first datagram is written
-            // before the pair waits for the next datagram or one reply. A reply
-            // is never consumed by a different pair because each pair owns its
-            // upstream socket.
-            let mut alive = true;
-            if let Some(datagram) = first.take() {
-                if uplink.send(&host, port, &datagram).await.is_err() {
-                    alive = false;
-                }
+            // Send the first datagram before waiting for queued traffic or a reply.
+            if uplink.send(&host, port, &first).await.is_err() {
+                let _ = closed.send(task_key.clone());
+                while rx.recv().await.is_some() {}
+                return;
             }
-            while alive {
+            // One mutable borrow at a time: the pair owns the socket and cipher,
+            // so replies cannot be consumed by a different target.
+            loop {
                 tokio::select! {
                     datagram = rx.recv() => {
                         let Some(datagram) = datagram else { break };
@@ -361,8 +355,6 @@ impl Pairs {
                     }
                     received = uplink.recv_from(&mut buffer) => match received {
                         Ok(Some((payload, from_host, from_port))) => {
-                            // A reply proves the pair is alive even when the
-                            // client sends nothing, so refresh its idleness.
                             let _ = touched.try_send(touch_key.clone());
                             if replies
                                 .send(Reply {
@@ -587,6 +579,6 @@ mod tests {
         assert_eq!(pairs.len(), 1);
         // A zero idle timeout makes every pair due immediately.
         pairs.sweep_after(Duration::ZERO);
-        assert!(pairs.is_empty());
+        assert_eq!(pairs.len(), 0);
     }
 }

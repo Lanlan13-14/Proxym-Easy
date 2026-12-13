@@ -24,6 +24,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 type Error = Box<dyn std::error::Error + Send + Sync>;
+type ChildReceiver = mpsc::Receiver<Result<UdpPacket, String>>;
+type OpenResult = Result<(u16, ChildReceiver), String>;
+type OpenReply = oneshot::Sender<OpenResult>;
 const QUEUE: usize = 32;
 const CHILDREN: usize = 1024;
 const IDLE: Duration = Duration::from_secs(60);
@@ -89,11 +92,7 @@ pub(crate) struct Carrier {
     closes: mpsc::UnboundedSender<u16>,
 }
 enum Command {
-    Open(
-        Destination,
-        bool,
-        oneshot::Sender<Result<(u16, mpsc::Receiver<Result<UdpPacket, String>>), String>>,
-    ),
+    Open(Destination, bool, OpenReply),
     Data(u16, Vec<u8>),
     Packet(u16, String, u16, Vec<u8>),
 }
@@ -203,14 +202,9 @@ async fn drive_client(
     // carrier stops consuming records, and it is aborted when this carrier
     // exits so no task is left waiting on a dead socket.
     let reader_task = tokio::spawn(async move {
-        loop {
-            match reader.read_record(&mut input).await {
-                Ok(bytes) => {
-                    if record_tx.send(bytes).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(bytes) = reader.read_record(&mut input).await {
+            if record_tx.send(bytes).await.is_err() {
+                break;
             }
         }
     });
@@ -359,14 +353,9 @@ where
     let (record_tx, mut records) = mpsc::channel(QUEUE);
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move {
-        loop {
-            match reader.read_record(&mut input).await {
-                Ok(record) => {
-                    if record_tx.send(record).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(record) = reader.read_record(&mut input).await {
+            if record_tx.send(record).await.is_err() {
+                break;
             }
         }
     });
@@ -520,9 +509,9 @@ where
                         Err(error) => tracing::debug!(%error, "dropped oversized mux UDP response"),
                     }
                 }
-                ChildEvent::End(id,failed) => if children.remove(&id).is_some() {
-                    send(&mut writer, &mut output, MuxFrame::end(id,failed)).await?;
-                },
+                ChildEvent::End(id, failed) if children.remove(&id).is_some() => {
+                    send(&mut writer, &mut output, MuxFrame::end(id, failed)).await?;
+                }
                 _ => {},
             },
             _ = tasks.join_next(), if tasks.len() > 1 => {},

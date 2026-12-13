@@ -400,14 +400,9 @@ where
     // The reader task owns the inbound half, so it is aborted when this loop
     // ends instead of waiting forever on a socket nobody reads any more.
     let reader_task = tokio::spawn(async move {
-        loop {
-            match reader.read_record(&mut input).await {
-                Ok(record) => {
-                    if record_tx.send(record).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(record) = reader.read_record(&mut input).await {
+            if record_tx.send(record).await.is_err() {
+                break;
             }
         }
     });
