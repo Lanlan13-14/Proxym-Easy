@@ -326,7 +326,7 @@ where
     let outbound = router.select(&inbound, &destination).clone();
     // A UDP request is routed per datagram by `relay_vless_xudp`; opening a
     // single outbound here would pin the whole stream to one target.
-    let mut remote = if request.command == vless_enc::COMMAND_UDP {
+    let remote = if request.command == vless_enc::COMMAND_UDP {
         None
     } else {
         Some(open_outbound_public(&outbound, &destination, &dns).await?)
@@ -399,7 +399,9 @@ where
     let (mut input, mut output) = tokio::io::split(client);
     let (mut reader, mut writer) = session.into_split();
     let (record_tx, mut records) = tokio::sync::mpsc::channel::<Vec<u8>>(udp_runtime::QUEUE);
-    tokio::spawn(async move {
+    // The reader task owns the inbound half, so it is aborted when this loop
+    // ends instead of waiting forever on a socket nobody reads any more.
+    let reader_task = tokio::spawn(async move {
         loop {
             match reader.read_record(&mut input).await {
                 Ok(record) => {
@@ -415,30 +417,51 @@ where
     let dns = DnsClientHandle(dns);
     let mut pending = initial;
     let mut sweep = udp_runtime::sweep_interval();
-    loop {
-        while !pending.is_empty() {
-            let consumed = route_xudp_record(&pending, &mut pairs, &dns, &outbound).await?;
-            if consumed == 0 {
-                break;
+    // Every early return must still stop the reader task, so the loop body runs
+    // in an inner future and the abort happens exactly once, below.
+    let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
+        loop {
+            while !pending.is_empty() {
+                let consumed = route_xudp_record(&pending, &mut pairs, &dns, &outbound).await?;
+                if consumed == 0 {
+                    break;
+                }
+                pending.drain(..consumed);
             }
-            pending.drain(..consumed);
-        }
-        tokio::select! {
-            record = records.recv() => match record {
-                Some(record) => pending.extend(record),
-                None => break,
-            },
-            reply = udp_runtime::next_event(&mut replies, &mut sweep) => {
-                if let Some(reply) = reply {
-                    let packet = vless_enc::encode_xudp_packet_to(&reply.host, reply.port, &reply.payload)?;
-                    writer.write_record(&mut output, &packet).await?;
-                } else {
-                    pairs.sweep();
+            tokio::select! {
+                record = records.recv() => match record {
+                    Some(record) => {
+                        pending.extend(record);
+                        // A whole packet is always consumed above, so only one
+                        // partial frame can ever be held here.
+                        if pending.len() > udp_runtime::MAX_REASSEMBLY {
+                            return Err("VLESS XUDP stream exceeded its reassembly limit".into());
+                        }
+                    }
+                    None => break,
+                },
+                reply = udp_runtime::next_event(&mut replies, &mut sweep) => {
+                    if let Some(reply) = reply {
+                        let packet = vless_enc::encode_xudp_packet_to(
+                            &reply.host,
+                            reply.port,
+                            &reply.payload,
+                        )?;
+                        writer.write_record(&mut output, &packet).await?;
+                    } else {
+                        pairs.sweep();
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+    // Dropping the pair queues closes every upstream, and the reader is stopped
+    // whether the loop ended normally or failed.
+    drop(pairs);
+    reader_task.abort();
+    result
 }
 
 /// Routes every whole XUDP packet at the front of `pending`. Returns how many
@@ -462,11 +485,11 @@ async fn route_xudp_record(
         } else {
             packet.address.clone()
         };
-        if !pairs.send(XUDP_CLIENT, &host, packet.port, &packet.payload) {
+        if !pairs.send(xudp_client(), &host, packet.port, &packet.payload) {
             let outbound = outbound.clone();
             let dns = dns.clone();
             pairs.open(
-                XUDP_CLIENT,
+                xudp_client(),
                 host.clone(),
                 packet.port,
                 packet.payload.clone(),
@@ -478,7 +501,9 @@ async fn route_xudp_record(
 }
 
 /// Stand-in client address for one VLESS XUDP stream.
-const XUDP_CLIENT: SocketAddr = SocketAddr::from(([0u8, 0, 0, 0], 0));
+fn xudp_client() -> SocketAddr {
+    SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0)
+}
 
 /// A cheap clone of the shared resolver handle.
 #[derive(Clone)]
@@ -518,12 +543,18 @@ async fn dial_xudp_uplink(
             let link = connect_socks_udp(remote, &dns.0)
                 .await
                 .map_err(|error| error.to_string())?;
-            let RemoteLink::Socks { stream, peer, .. } = link else {
+            let RemoteLink::Socks {
+                stream,
+                _relay,
+                peer,
+            } = link
+            else {
                 return Err("SOCKS UDP outbound was not established".into());
             };
             Ok(udp_runtime::Uplink::Socks {
                 relay: peer,
                 local: Arc::new(stream),
+                _control: _relay,
             })
         }
         Outbound::Shadowsocks(remote) => {
@@ -557,10 +588,30 @@ async fn dial_xudp_uplink(
             Ok(udp_runtime::Uplink::Hysteria2(association))
         }
         Outbound::VlessEnc(remote) => {
+            // A mux outbound shares one carrier between every child, so the
+            // carrier frames each datagram with its own destination.
+            if remote.mux {
+                let link = vless_mux_runtime::connect(remote, &destination, &dns.0, true)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let RemoteLink::Mux(stream) = link else {
+                    return Err("VLESS Mux outbound was not established".into());
+                };
+                return Ok(udp_runtime::Uplink::Mux(stream));
+            }
             let (stream, session) = connect_vless_udp_session(remote, &destination, &dns.0)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(udp_runtime::Uplink::Vless { stream, session })
+            let (reader, writer) = session.into_split();
+            Ok(udp_runtime::Uplink::Vless(Box::new(
+                udp_runtime::VlessUplink {
+                    stream,
+                    reader,
+                    writer,
+                    pending: Vec::new(),
+                    decoded: std::collections::VecDeque::new(),
+                },
+            )))
         }
     }
 }
@@ -697,11 +748,13 @@ impl RemoteLink {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match self {
             Self::Mux(stream) => stream.send_to(host, port, bytes).await?,
-            Self::Udp(socket) => socket.send(bytes).await?,
+            Self::Udp(socket) => {
+                socket.send(bytes).await?;
+            }
             Self::Socks { stream, peer, .. } => {
                 stream
                     .send_to(&socks5::encode_udp_packet(host, port, bytes), *peer)
-                    .await?
+                    .await?;
             }
             Self::Encrypted { stream, session } => {
                 let record = vless_enc::encode_xudp_packet_to(host, port, bytes)?;
@@ -886,6 +939,9 @@ pub(crate) async fn open_udp_outbound_public(
             if remote.mux {
                 return vless_mux_runtime::connect(remote, destination, dns, true).await;
             }
+            // One whole session stays here because a mux child owns this link
+            // alone and reads and writes it in sequence. A pair-based UDP relay
+            // splits the session in `dial_xudp_uplink` instead.
             connect_vless_udp_session(remote, destination, dns)
                 .await
                 .map(|(stream, session)| RemoteLink::Encrypted { stream, session })
@@ -1014,6 +1070,9 @@ async fn connect_vless_transport(
                 continue;
             }
         };
+        // Without TLS there is no SNI, so a WebSocket or HTTP host must be the
+        // configured address; with TLS the server name is what a real client
+        // sends, which is also what the server routes on.
         let host = outbound
             .tls
             .as_ref()
@@ -1265,12 +1324,18 @@ async fn dial_udp_outbound(
             let link = connect_socks_udp(remote, &dns)
                 .await
                 .map_err(|error| error.to_string())?;
-            let RemoteLink::Socks { stream, peer, .. } = link else {
+            let RemoteLink::Socks {
+                stream,
+                _relay,
+                peer,
+            } = link
+            else {
                 return Err("SOCKS UDP outbound was not established".into());
             };
             Ok(udp_runtime::Uplink::Socks {
                 relay: peer,
                 local: Arc::new(stream),
+                _control: _relay,
             })
         }
         Outbound::Shadowsocks(remote) => {
@@ -1304,18 +1369,41 @@ async fn dial_udp_outbound(
             Ok(udp_runtime::Uplink::Hysteria2(association))
         }
         Outbound::VlessEnc(remote) => {
+            if remote.mux {
+                let link = vless_mux_runtime::connect(remote, &destination, &dns, true)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let RemoteLink::Mux(stream) = link else {
+                    return Err("VLESS Mux outbound was not established".into());
+                };
+                return Ok(udp_runtime::Uplink::Mux(stream));
+            }
             // XUDP over a command-2 stream. Each pair owns one session because
-            // the target is fixed in the VLESS request header.
+            // the target is fixed in the VLESS request header, and the AEAD is
+            // split so writing a datagram never holds the read direction.
             let (stream, session) = connect_vless_udp_session(remote, &destination, &dns)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(udp_runtime::Uplink::Vless { stream, session })
+            let (reader, writer) = session.into_split();
+            Ok(udp_runtime::Uplink::Vless(Box::new(
+                udp_runtime::VlessUplink {
+                    stream,
+                    reader,
+                    writer,
+                    pending: Vec::new(),
+                    decoded: std::collections::VecDeque::new(),
+                },
+            )))
         }
     }
 }
 
 /// Opens one VLESS command-2 session and waits for its acceptance record.
-async fn connect_vless_udp_session(
+///
+/// Returns the transport plus a whole [`Session`]: only the handshake needs
+/// both AEAD directions, and the caller keeps one owner for it. A caller that
+/// must read and write concurrently splits it with [`Session::into_split`].
+pub(crate) async fn connect_vless_udp_session(
     outbound: &crate::config::VlessEncOutbound,
     destination: &Destination,
     dns: &DnsClient,
@@ -1326,24 +1414,9 @@ async fn connect_vless_udp_session(
     let uuid = vless_enc::parse_uuid(&outbound.uuid)?;
     let (mut stream, mut session) = connect_vless_session(outbound, dns).await?;
     let request = VlessRequest::udp(uuid, &destination.host, destination.port).encode();
-    match &mut stream {
-        VlessTransport::Tcp(stream) => {
-            session.write_record(stream, &request).await?;
-            vless_enc::decode_response(&session.read_record(stream).await?)?;
-        }
-        VlessTransport::Tls(stream) => {
-            session.write_record(stream, &request).await?;
-            vless_enc::decode_response(&session.read_record(stream).await?)?;
-        }
-        VlessTransport::Ws(stream) => {
-            session.write_record(stream, &request).await?;
-            vless_enc::decode_response(&session.read_record(stream).await?)?;
-        }
-        VlessTransport::Wss(stream) => {
-            session.write_record(stream, &request).await?;
-            vless_enc::decode_response(&session.read_record(stream).await?)?;
-        }
-    }
+    session.write_record(&mut stream, &request).await?;
+    let response = session.read_record(&mut stream).await?;
+    vless_enc::decode_response(&response)?;
     Ok((stream, session))
 }
 

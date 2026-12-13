@@ -204,6 +204,9 @@ async fn serve_shadowsocks_udp(
                     port: message.target.port,
                 };
                 if !pairs.send(peer, &destination.host, destination.port, &message.payload) {
+                    // Route through the association's own outbound, exactly like
+                    // a TCP request from the same inbound. Dialing happens in
+                    // the pair's task, so this loop never waits on DNS/a target.
                     let outbound = router.select(&inbound, &destination).clone();
                     let dns = Arc::clone(&dns);
                     pairs.open(
@@ -211,7 +214,7 @@ async fn serve_shadowsocks_udp(
                         destination.host.clone(),
                         destination.port,
                         message.payload,
-                        move |host, port| dial_ss_udp(outbound, dns, host, port),
+                        move |host, port| dial_udp_uplink(outbound, dns, host, port),
                     );
                 }
             }
@@ -255,13 +258,11 @@ async fn serve_shadowsocks_udp(
 
 /// Dials one Shadowsocks UDP upstream for a pair.
 async fn dial_ss_udp(
-    outbound: crate::config::ShadowsocksOutbound,
-    dns: Arc<DnsClient>,
-    host: String,
-    port: u16,
+    remote: &ShadowsocksOutbound,
+    dns: &DnsClient,
+    destination: &Destination,
 ) -> Result<crate::udp_runtime::Uplink, String> {
-    let destination = Destination { host, port };
-    let link = connect_shadowsocks_udp(&outbound, &destination, &dns)
+    let link = connect_shadowsocks_udp(remote, destination, dns)
         .await
         .map_err(|error| error.to_string())?;
     let crate::RemoteLink::ShadowsocksUdp {
@@ -512,13 +513,18 @@ async fn dial_udp_uplink(
                 .map_err(|error| error.to_string())?;
             Ok(crate::udp_runtime::Uplink::Direct(Arc::new(remote)))
         }
-        crate::config::Outbound::Shadowsocks(remote) => {
-            dial_ss_udp(remote.clone(), dns, destination.host, destination.port).await
+        crate::config::Outbound::Shadowsocks(ss) => dial_ss_udp(ss, &dns, &destination).await,
+        crate::config::Outbound::Hysteria2(remote) => {
+            let link = connect_hysteria2_udp(remote, &destination, &dns)
+                .await
+                .map_err(|error| error.to_string())?;
+            let crate::RemoteLink::Hysteria2Udp { association, .. } = link else {
+                return Err("Hysteria2 UDP outbound was not established".into());
+            };
+            Ok(crate::udp_runtime::Uplink::Hysteria2(association))
         }
-        crate::config::Outbound::Hysteria2(_)
-        | crate::config::Outbound::Socks(_)
-        | crate::config::Outbound::VlessEnc(_) => {
-            Err("nested UDP upstream is not supported for this outbound".into())
+        crate::config::Outbound::Socks(_) | crate::config::Outbound::VlessEnc(_) => {
+            Err("this UDP upstream is not dialed by the Shadowsocks relay".into())
         }
     }
 }

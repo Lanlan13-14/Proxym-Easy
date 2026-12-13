@@ -261,7 +261,7 @@ async fn drive_loop<W: AsyncWrite + Unpin>(
                     }
                 }
                 frame::STATUS_END => {
-                    if let Some(mut child) = children.remove(&received.session_id) {
+                    if let Some(child) = children.remove(&received.session_id) {
                         if received.option & frame::OPTION_ERROR != 0 {
                             let _ = child.try_send(Err("mux target failed".into()));
                         }
