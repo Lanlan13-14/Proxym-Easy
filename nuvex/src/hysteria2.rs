@@ -1646,8 +1646,12 @@ async fn drive_server(
                         http.inner.conn.stop_accepting_bidi();
                     }
                     Err(Hy2Error::Auth) => {
-                        inner.connection.close(
-                            VarInt::from_u32(CLOSE_PROTOCOL_ERROR as u32),
+                        // Close through h3 so the code lands in the HTTP/3
+                        // error space. `quinn::Connection::close` takes a raw
+                        // VarInt, and a bare 0x101 is a QUIC transport close
+                        // that the client reports as H3_GENERAL_PROTOCOL_ERROR.
+                        http.inner.conn.close(
+                            h3::error::Code::H3_GENERAL_PROTOCOL_ERROR,
                             b"auth",
                         );
                         return Err(Hy2Error::Auth);
