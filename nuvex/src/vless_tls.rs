@@ -277,7 +277,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             let mut buffer = [0u8; 16 * 1024];
             let mut read = ReadBuf::new(&mut buffer);
             match Pin::new(&mut self.stream).poll_read(context, &mut read) {
-                Poll::Pending if wrote => return Poll::Pending,
+                // A duplex peer can be waiting for the bytes just written.
+                // Pending here only means "no ciphertext yet"; the waker is
+                // still registered, so keep driving this side.
+                Poll::Pending if wrote => continue,
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) if read.filled().is_empty() => {
@@ -528,7 +531,23 @@ mod tests {
         });
         let name = server_name("localhost").unwrap();
         let result = timeout(HANDSHAKE_TIMEOUT, async move {
-            let tls = TlsStream::client_handshake(client_socket, client_config, name).await?;
+            // Both ends of a duplex must be polled together; awaiting the
+            // client handshake alone leaves the server unable to answer.
+            let mut handshake = std::pin::pin!(TlsStream::client_handshake(
+                client_socket,
+                client_config,
+                name,
+            ));
+            let tls = std::future::poll_fn(|context| {
+                if let Poll::Ready(joined) = std::pin::Pin::new(&mut server_task).poll(context) {
+                    return Poll::Ready(Err(match joined {
+                        Ok(()) => "server finished before the client handshake".to_owned(),
+                        Err(error) => format!("server task failed: {error}"),
+                    }));
+                }
+                handshake.as_mut().poll(context).map_err(|error| error)
+            })
+            .await?;
             let mut ws =
                 crate::vless_ws::WsStream::client_connect(tls, "/vless", "localhost").await?;
             ws.write_all(b"enc-record")
