@@ -38,7 +38,7 @@ pub(crate) struct VlessUplink {
     pub pending: Vec<u8>,
     /// Packets already decoded from the pending byte stream. Keeping these
     /// here prevents dropping later datagrams from the same encrypted record.
-    decoded: std::collections::VecDeque<crate::vless_enc::XudpPacket>,
+    pub decoded: std::collections::VecDeque<crate::vless_enc::XudpPacket>,
 }
 
 /// One datagram returned by an upstream, still carrying its own source.
