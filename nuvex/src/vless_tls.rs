@@ -177,7 +177,7 @@ pub fn server_name(value: &str) -> Result<ServerName<'static>, String> {
 }
 
 fn encode_alpn(alpn: Option<&[String]>, websocket: bool) -> Result<Vec<Vec<u8>>, String> {
-    let values = match alpn {
+    let values: Vec<Vec<u8>> = match alpn {
         Some(values) if !values.is_empty() => values
             .iter()
             .map(|value| value.as_bytes().to_vec())
@@ -251,14 +251,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             let mut wrote = false;
             while self.outbound.is_empty() && self.state.wants_write() {
                 let mut buffer = vec![0u8; 16 * 1024];
-                let mut writer = CursorWriter {
-                    buffer: &mut buffer,
-                    position: 0,
+                let written = {
+                    let mut writer = CursorWriter {
+                        buffer: &mut buffer,
+                        position: 0,
+                    };
+                    if let Err(error) = self.state.write_tls(&mut writer) {
+                        return Poll::Ready(Err(error));
+                    }
+                    writer.position
                 };
-                if let Err(error) = self.state.write_tls(&mut writer) {
-                    return Poll::Ready(Err(error));
-                }
-                self.outbound.extend_from_slice(&buffer[..writer.position]);
+                self.outbound.extend_from_slice(&buffer[..written]);
                 match self.flush_outbound(context) {
                     Poll::Ready(Ok(())) => {}
                     other => return other,
@@ -369,8 +372,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        if let Some(error) = this.failed.clone() {
-            return Poll::Ready(Err(error));
+        if let Some(error) = this.failed.as_ref() {
+            return Poll::Ready(Err(clone_io(&error)));
         }
         if this.plaintext_pos >= this.plaintext.len() {
             let mut buffer = [0u8; 16 * 1024];
@@ -382,8 +385,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => {
-                    this.failed = Some(clone_io(error));
-                    return Poll::Ready(Err(this.failed.clone().unwrap()));
+                    let stored = clone_io(&error);
+                    let returned = clone_io(&stored);
+                    this.failed = Some(stored);
+                    return Poll::Ready(Err(returned));
                 }
             }
         }
@@ -435,8 +440,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if let Some(error) = this.failed.clone() {
-            return Poll::Ready(Err(error));
+        if let Some(error) = this.failed.as_ref() {
+            return Poll::Ready(Err(clone_io(&error)));
         }
         match this.state.writer().write(bytes) {
             Ok(0) => {
@@ -484,7 +489,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
     }
 }
 
-fn clone_io(error: io::Error) -> io::Error {
+fn clone_io(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), error.to_string())
 }
 
