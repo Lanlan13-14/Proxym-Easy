@@ -54,3 +54,23 @@ version = "1"
 [dependencies.fastrand]
 version = "2.3.0"
 
+[dependencies.futures-util]
+version = "0.3"
+features = ["io"]
+default-features = false
+
+[dependencies.http]
+version = "1"
+
+[dependencies.pin-project-lite]
+version = "0.2"
+default-features = false
+
+[dependencies.tokio]
+version = "1"
+features = ["sync"]
+
+[dependencies.tracing]
+version = "0.1.40"
+optional = true
+
