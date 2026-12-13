@@ -92,7 +92,10 @@ jobs:
       - name: Test and lint
         working-directory: nuvex
         run: |
-          cargo test --locked --all-targets --target ${{ matrix.target }}
+          # Tests run on the runner's host target: an aarch64 test binary cannot
+          # execute on the x86_64 runner (Exec format error). Clippy below still
+          # checks the selected target without running code.
+          cargo test --locked --all-targets
           cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Build static binary
         working-directory: nuvex
