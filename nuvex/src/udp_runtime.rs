@@ -326,6 +326,7 @@ impl Pairs {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
         let replies = self.replies.clone();
         let closed = self.closed.clone();
+        let task_key = key.clone();
         let touched = self.touched.clone();
         let touch_key = key.clone();
         let dial_host = host.clone();
@@ -334,7 +335,7 @@ impl Pairs {
                 Ok(uplink) => uplink,
                 Err(error) => {
                     tracing::debug!(%error, "UDP upstream dial failed");
-                    let _ = closed.send(key);
+                    let _ = closed.send(task_key.clone());
                     return;
                 }
             };
@@ -384,7 +385,7 @@ impl Pairs {
                     },
                 }
             }
-            let _ = closed.send(key);
+            let _ = closed.send(task_key.clone());
             // Drain so the association's `try_send` never waits on a dead pair.
             while rx.recv().await.is_some() {}
         });
@@ -537,11 +538,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             (a.address.as_str(), a.port, a.payload.as_slice()),
-            ("1.1.1.1", 53, b"one")
+            ("1.1.1.1", 53, b"one".as_slice())
         );
         assert_eq!(
             (b.address.as_str(), b.port, b.payload.as_slice()),
-            ("1.0.0.1", 123, b"two")
+            ("1.0.0.1", 123, b"two".as_slice())
         );
         assert!(next_xudp_packet(&mut pending, &mut decoded)
             .unwrap()
