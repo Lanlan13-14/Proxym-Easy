@@ -1479,15 +1479,15 @@ async fn http3_authenticate_client(
     // blocked in `Connection::accept` (`server/connection.rs`
     // `poll_accept_request_stream_internal` polls the control stream first),
     // so `recv_response` never sees status 233 or the 404.
+    let (mut driver, mut sender) = timeout("http3 client setup", h3::client::new(quic))
+        .await?
+        .map_err(h3_err)?;
     // Grease is on by default and opens a fourth unidirectional stream. The
     // transport grants exactly three (control, QPACK encoder, QPACK decoder),
     // so the grease stream is refused and the peer closes the connection.
-    let (driver, mut sender) = timeout(
-        "http3 client setup",
-        h3::client::builder().send_grease(false).build(quic),
-    )
-    .await?
-    .map_err(h3_err)?;
+    // `send_grease_stream_flag` is crate-private, so the public config is the
+    // switch `poll_control` reads.
+    driver.inner.config.send_grease = false;
     let driver = tokio::spawn(async move {
         let mut driver = driver;
         // `wait_idle` resolves with the connection error once the peer closes.
@@ -1625,14 +1625,11 @@ async fn drive_server(
     mut udp_out: mpsc::Receiver<UdpDatagram>,
 ) -> Hy2Result<()> {
     let quic = h3_quinn::Connection::new(inner.connection.clone());
-    let mut http = timeout(
-        "http3 server setup",
-        h3::server::builder()
-            .send_grease(false)
-            .build::<_, Bytes>(quic),
-    )
-    .await?
-    .map_err(h3_err)?;
+    let mut http = timeout("http3 server setup", h3::server::Connection::new(quic))
+        .await?
+        .map_err(h3_err)?;
+    // Same three-stream budget as the client: skip the reserved grease stream.
+    http.inner.config.send_grease = false;
     let mut packet_ids = HashMap::<u32, u16>::new();
     let mut authenticated = false;
     loop {
