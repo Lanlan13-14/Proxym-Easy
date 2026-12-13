@@ -1650,7 +1650,8 @@ async fn drive_server(
                         // error space. `quinn::Connection::close` takes a raw
                         // VarInt, and a bare 0x101 is a QUIC transport close
                         // that the client reports as H3_GENERAL_PROTOCOL_ERROR.
-                        http.inner.conn.close(
+                        h3::quic::OpenStreams::<Bytes>::close(
+                            &mut http.inner.conn,
                             h3::error::Code::H3_GENERAL_PROTOCOL_ERROR,
                             b"auth",
                         );
