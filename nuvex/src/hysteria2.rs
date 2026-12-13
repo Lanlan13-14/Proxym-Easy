@@ -878,7 +878,10 @@ fn quic_transport() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     let _ = transport
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_STREAMS))
-        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        // HTTP/3 needs three unidirectional streams (control, QPACK encoder,
+        // QPACK decoder). Zero here makes `h3::client::new` wait forever on
+        // `poll_open_send`, because the peer never grants the credit.
+        .max_concurrent_uni_streams(VarInt::from_u32(3))
         .datagram_receive_buffer_size(Some(MAX_UDP_SIZE * 32))
         .datagram_send_buffer_size(1024 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(10)))
