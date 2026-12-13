@@ -389,7 +389,7 @@ impl Pairs {
             // Drain so the association's `try_send` never waits on a dead pair.
             while rx.recv().await.is_some() {}
         });
-        self.queues.insert(key, tx);
+        self.queues.insert(key.clone(), tx);
         self.last.insert(key, tokio::time::Instant::now());
     }
 
