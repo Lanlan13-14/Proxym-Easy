@@ -1238,13 +1238,15 @@ async fn udp_associate(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let socket = Arc::new(udp_runtime::association_socket(&control).await?);
     socks5::reply_success(&mut control, socket.local_addr()?).await?;
-    // RFC 1928: the client names the address it will send from. When it does
-    // not know (0.0.0.0 / ::), the control peer is the only allowed source.
-    let expected: SocketAddr = if request.host == "0.0.0.0" || request.host == "::" {
-        peer
+    // The IP is always constrained to the TCP control peer. A client often
+    // sends port 0 for an unspecified UDP source port, which means the server
+    // must bind the association to the first source port observed on that IP.
+    let expected_ip = if request.host == "0.0.0.0" || request.host == "::" {
+        peer.ip()
     } else {
-        format!("{}:{}", request.host, request.port).parse()?
+        request.host.parse::<std::net::IpAddr>()?
     };
+    let expected_port = request.port;
     let (mut pairs, mut replies) = udp_runtime::Pairs::new();
     let mut buffer = vec![0u8; 65_535];
     let mut sweep = udp_runtime::sweep_interval();
@@ -1253,12 +1255,14 @@ async fn udp_associate(
             result = control.read_u8() => { if result.is_err() { break; } }
             received = socket.recv_from(&mut buffer) => {
                 let (size, from) = received?;
-                // Only the declared client may inject datagrams. Comparing the
-                // whole address keeps another host on the same IP out.
-                if from != expected {
+                // Only the declared client IP may inject datagrams. If the
+                // request included a source port, enforce it as well; port 0
+                // explicitly means the client did not know it at setup time.
+                if from.ip() != expected_ip || (expected_port != 0 && from.port() != expected_port) {
                     debug!(%from, "dropped SOCKS UDP datagram from an unexpected source");
                     continue;
                 }
+                let client = SocketAddr::new(from.ip(), from.port());
                 let (host, port, payload) = match socks5::decode_udp_packet(&buffer[..size]) {
                     Ok(parsed) => parsed,
                     Err(error) => {
@@ -1267,10 +1271,10 @@ async fn udp_associate(
                     }
                 };
                 let destination = Destination { host: host.clone(), port };
-                if !pairs.send(from, &host, port, &payload) {
+                if !pairs.send(client, &host, port, &payload) {
                     let outbound = router.select(&inbound, &destination).clone();
                     let dns = Arc::clone(&dns);
-                    pairs.open(from, host.clone(), port, payload, move |host, port| {
+                    pairs.open(client, host.clone(), port, payload, move |host, port| {
                         dial_udp_outbound(outbound, dns, host, port)
                     });
                 }
