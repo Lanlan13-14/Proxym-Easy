@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 rust-version = "1.70"
-name = "h3-quinn"
+name = "nuvex-h3-quinn"
 version = "0.0.10"
 authors = ["Jean-Christophe BEGUE <jc.begue@pm.me>"]
 build = false
@@ -51,7 +51,9 @@ version = "1"
 version = "0.3.28"
 
 [dependencies.h3]
+package = "nuvex-h3"
 version = "0.0.8"
+path = "../h3-0.0.8"
 
 [dependencies.h3-datagram]
 version = "0.0.2"

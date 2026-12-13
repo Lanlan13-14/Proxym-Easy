@@ -47,8 +47,8 @@ crossterm = "0.28"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 ruzstd = { version = "=0.8.2", default-features = true }
 quinn = { version = "=0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring", "futures-io"] }
-h3 = { path = "vendor/h3-0.0.8", default-features = false }
-h3-quinn = { path = "vendor/h3-quinn-0.0.10", default-features = false }
+h3 = { package = "nuvex-h3", path = "vendor/h3-0.0.8", default-features = false }
+h3-quinn = { package = "nuvex-h3-quinn", path = "vendor/h3-quinn-0.0.10", default-features = false }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "=0.26.11"
