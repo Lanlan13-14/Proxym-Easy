@@ -420,7 +420,15 @@ where
     let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
         loop {
             while !pending.is_empty() {
-                let consumed = route_xudp_record(&pending, &mut pairs, &dns, &outbound).await?;
+                let consumed = route_xudp_record(
+                    &pending,
+                    &mut pairs,
+                    &dns,
+                    &outbound,
+                    &default_target.0,
+                    default_target.1,
+                )
+                .await?;
                 if consumed == 0 {
                     break;
                 }
@@ -468,6 +476,8 @@ async fn route_xudp_record(
     pairs: &mut udp_runtime::Pairs,
     dns: &DnsClientHandle,
     outbound: &Outbound,
+    default_host: &str,
+    default_port: u16,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
     let Some((packets, consumed)) = vless_enc::try_decode_xudp_packets(pending)? else {
         return Ok(0);
@@ -477,17 +487,22 @@ async fn route_xudp_record(
             continue;
         }
         let host = if packet.address.is_empty() {
-            "0.0.0.0".to_owned()
+            default_host.to_owned()
         } else {
             packet.address.clone()
         };
-        if !pairs.send(xudp_client(), &host, packet.port, &packet.payload) {
+        let port = if packet.port == 0 {
+            default_port
+        } else {
+            packet.port
+        };
+        if !pairs.send(xudp_client(), &host, port, &packet.payload) {
             let outbound = outbound.clone();
             let dns = dns.clone();
             pairs.open(
                 xudp_client(),
                 host.clone(),
-                packet.port,
+                port,
                 packet.payload.clone(),
                 move |host, port| dial_xudp_uplink(outbound, dns, host, port),
             );
