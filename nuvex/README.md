@@ -194,6 +194,8 @@ routing:
 
 `dns.server` 是独立于代理目标路由的 DNS listener。UDP 和 TCP 共用配置的 `listen` 端口；每个请求按第一条匹配的 `qtypes` 转发，省略 `qtypes` 表示 catch-all。使用原始数值 QTYPE，不限制为 A/AAAA；未知值保留并交给 Hickory 的通用查询接口。标准 IN 类请求透传应答记录、TTL 和 RDATA；无路由返回 REFUSED，上游负响应保留相应 RCODE，超时/其他错误返回 SERVFAIL。畸形包丢弃。该服务会为客户端执行递归解析，默认示例只绑定 `127.0.0.1`；不要未经防火墙/访问控制直接暴露公网，否则会成为开放递归解析器。EDNS(0) 选项与 DNSSEC 查询参数未做透明透传。
 
+| 字段 | 说明 |
+|---|---|
 | `routing.rules[].inbound` | 匹配的入站标签列表 |
 | `routing.rules[].domain` | 目标域名或其父域名后缀 |
 | `routing.rules[].ip` | 目标 IP 字面量精确匹配；目标若是域名，不会为此规则先解析域名 |
