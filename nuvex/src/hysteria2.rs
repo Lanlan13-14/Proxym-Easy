@@ -1523,7 +1523,7 @@ async fn http3_authenticate_client(
             }
         }
     }
-    let fields = header_fields(response.headers());
+    let fields = response_fields(&response);
     match auth_response_from_fields(&fields) {
         Ok(response) => Ok((response, driver)),
         Err(error) => {
@@ -1571,6 +1571,41 @@ fn header_name(name: &str) -> Hy2Result<HeaderName> {
 
 fn header_value(value: &str) -> Hy2Result<HeaderValue> {
     HeaderValue::from_str(value).map_err(|_| Hy2Error::Protocol("header value is not ASCII".into()))
+}
+
+/// h3 keeps `:method`, `:scheme`, `:authority` and `:path` in the request line
+/// rather than the header map, so they must be rebuilt for the field parser.
+fn request_fields(request: &Request<()>) -> Vec<(String, String)> {
+    let uri = request.uri();
+    let mut fields = vec![
+        (":method".to_owned(), request.method().as_str().to_owned()),
+        (
+            ":scheme".to_owned(),
+            uri.scheme_str().unwrap_or_default().to_owned(),
+        ),
+        (
+            ":authority".to_owned(),
+            uri.authority()
+                .map(|a| a.as_str().to_owned())
+                .unwrap_or_default(),
+        ),
+        (
+            ":path".to_owned(),
+            uri.path_and_query()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_else(|| "/".to_owned()),
+        ),
+    ];
+    fields.extend(header_fields(request.headers()));
+    fields
+}
+
+/// h3 keeps `:status` in the response line, so it is added as a pseudo-header
+/// before the field parser checks the authentication status.
+fn response_fields(response: &Response<()>) -> Vec<(String, String)> {
+    let mut fields = vec![(":status".to_owned(), response.status().as_str().to_owned())];
+    fields.extend(header_fields(response.headers()));
+    fields
 }
 
 fn header_fields(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -1699,7 +1734,7 @@ where
         .map_err(h3_err)?
         .is_some()
     {}
-    let fields = header_fields(request.headers());
+    let fields = request_fields(request);
     let parsed = auth_request_from_fields(&fields);
     let accepted = parsed
         .as_ref()
