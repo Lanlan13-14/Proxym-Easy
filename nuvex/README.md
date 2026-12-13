@@ -1,15 +1,35 @@
 # Nuvex
 
-Nuvex 是基于 Rust 和 Tokio 的代理转换器，支持 SOCKS5、Shadowsocks 2017/2022、Hysteria2 和 Xray VLESS Encryption。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。可选 DNS 服务端提供 UDP/TCP 监听并按 QTYPE 选择 DoH 上游；它仅在显式配置 `dns.server` 后启动。Shadowsocks 2017/2022、Hysteria2 和 VLESS ENC over WebSocket 已按各自官方报文接线，仓库 CI 已通过，但还没有与官方实现对端互操作的证据。SS2022 的 EIH 身份头尚未实现。Mihomo MRS 和 sing-box SRS 会保留逻辑表达式并拒绝不支持的谓词；规则 URL 会校验后发布缓存，刷新失败保留上一份。规则集与 DNS 服务端同样只有本仓库测试，没有外部对端验证。
+Nuvex 是基于 Rust 和 Tokio 的代理转换器。一个进程、一个 YAML 文件可以同时运行 SOCKS5、Shadowsocks 2017/2022、Hysteria2 和 Xray VLESS Encryption 的多个入站与出站。每个入站绑定一个默认出站。代理出站会透传目标域名，不把代理目标交给 DNS 解析。
+
+可选的 `dns.server` 是独立的 DNS listener，只在显式配置后启动。远程规则集同样可选。下面的状态只根据本仓库代码和测试编写，没有与 Xray、sing-box、Shadowsocks 或 Hysteria 官方实现对端互操作的证据，因此不写“已互通”。
 
 安装后，在终端输入 **`nuvex-easy`**，即可进入统一管理界面。界面支持 **English、简体中文、繁体中文**，可完成安装、配置预览、ENC 入站生成与 URI 输出、配置编辑和校验、服务启动/停止/重启、状态、日志、升级与卸载。
 
-| 入站 \ 出站 | `direct` | `socks` | `vless-enc` |
-|---|---:|---:|---:|
-| SOCKS5 | ✅ | ✅ | ✅ |
-| VLESS ENC | ✅ | ✅ | ✅ |
+## 协议组合
 
-`tests/matrix.rs` 对六种入站/出站组合分别进行 TCP 与 UDP 回环集成测试。SOCKS5 支持无认证、用户名/密码认证、`CONNECT`、`UDP ASSOCIATE`；VLESS ENC 支持 Xray 的 ML-KEM-768 + X25519 握手、记录层加密与 XUDP。**目标并非域名解析服务：代理出站（SOCKS、VLESS ENC、Shadowsocks、Hysteria2）会透传目标域名。DNS 服务端（`dns.server`）和远程规则集都是可选功能，未配置时不启动。** Hysteria2 的单元测试包含本机证书的 TCP/UDP 回环转发；Shadowsocks 的单元测试是编解码往返测试，不涉及网络。二者都不在矩阵测试内。
+路由可以为任意入站选择任意出站。`tests/matrix.rs` 只覆盖 SOCKS5 与 VLESS ENC TCP 之间的组合；其余组合有转发代码，但只有协议自己的单元测试。
+
+| 入站 \ 出站 | `direct` | `socks` | `vless-enc` | `shadowsocks` | `hysteria2` |
+|---|---|---|---|---|---|
+| `socks` | 矩阵 TCP/UDP | 矩阵 TCP/UDP | 矩阵 TCP/UDP | 有代码，无矩阵 | 有代码，无矩阵 |
+| `vless-enc` | 矩阵 TCP/UDP | 矩阵 TCP/UDP | 矩阵 TCP/UDP | 有代码，无矩阵 | 有代码，无矩阵 |
+| `shadowsocks` | 有代码，无矩阵 | 有代码，无矩阵 | 有代码，无矩阵 | 有代码，无矩阵 | 有代码，无矩阵 |
+| `hysteria2` | 有代码，无矩阵 | 有代码，无矩阵 | 有代码，无矩阵 | 有代码，无矩阵 | 有代码，无矩阵 |
+
+矩阵里的 VLESS ENC 是 `network: tcp`，不是 WebSocket，也不是 TLS。
+
+## 协议能力
+
+| 协议 | network | TLS | UDP | mux |
+|---|---|---|---|---|
+| SOCKS5 | TCP 监听 | 未实现 | 已实现，`udp: true` 时接受 `UDP ASSOCIATE` | 未实现 |
+| VLESS ENC | `tcp` 或 `ws` | 已实现。`tls` 可与 `tcp` 或 `ws` 组合；省略 `tls` 为明文 | 已实现。`command = 2` 的 XUDP，承载在同一条连接上 | `mux: true` 时每个 TCP 目标单独发送 command 3，地址为 `v1.mux.cool`，随后只开一个 session id。没有跨目标复用。UDP over mux 明确拒绝 |
+| Shadowsocks | TCP 监听 | 未实现 | 已实现，SIP004 与 SIP022 数据报 | 未实现 |
+| Hysteria2 | QUIC | 已实现。入站使用 PEM 文件，出站只校验 Web PKI | 已实现，QUIC datagram | 未实现 |
+| `direct` | 系统 TCP/UDP | 不适用 | 已实现 | 不适用 |
+
+VLESS ENC 的 WebSocket、TLS 和 mux 都有单元测试。它们没有矩阵测试，也没有与 Xray 对端的互操作测试。
 
 ## 一键部署
 
@@ -27,19 +47,13 @@ chmod +x deploy.sh
 sudo ./deploy.sh install
 ```
 
-脚本自动检测架构，下载对应的 musl Release，校验 `.sha256`，安装 Nuvex、`nuvex-easy`、配置样例、管理脚本和 systemd 服务。系统依赖：root、curl、tar、sha256sum、python3。指定版本可执行 `VERSION=nuvex-v1.0.1 sudo -E ./deploy.sh install`。
+脚本自动检测架构，下载对应的 musl Release，校验 `.sha256`，安装 Nuvex、`nuvex-easy`、配置样例、管理脚本和 systemd 服务。系统依赖：root、curl、tar、sha256sum、python3。指定版本时设置 `VERSION` 为对应的 `nuvex-v` 前缀标签，再执行 `sudo -E ./deploy.sh install`。
 
 安装后只需：
 
 ```sh
 nuvex-easy
 ```
-
-这就是三语管理界面。所有功能都可以在这里完成，不必再次下载仓库。
-
-- `↑/↓` 或 `j/k` 选择，`Enter` 执行，`l` 切换 **English / 简体中文 / 繁体中文**。
-- 安装、生成 ENC、编辑配置、启动、停止、重启、查看状态、实时日志、更新、卸载均在同一菜单内。
-- 更新和卸载会显示确认提示；`y` 或 Enter 确认，`Esc` 或 `n` 取消。
 
 从源码构建时才需要仓库。常用入口：
 
@@ -104,152 +118,325 @@ sudo /etc/nuvex/deploy.sh update       # 拉取最新 Release 并重启
 sudo /etc/nuvex/deploy.sh uninstall    # 删除二进制和服务，保留配置
 ```
 
-## 配置参数
+## 配置
 
-先复制 `config.example.yaml`，再用 `nuvex --config config.yaml --check` 校验。未指定 `-c/--config` 时，先找当前目录 `config.yaml`，再找 `/etc/nuvex/config.yaml`。
+先复制 `config.example.yaml`，再用 `nuvex --config config.yaml --check` 校验。未指定 `-c/--config` 时，先找当前目录 `config.yaml`，再找 `/etc/nuvex/config.yaml`。所有配置结构都是 `deny_unknown_fields`，文档和示例里没有代码中不存在的字段。
+
+完整示例见 `config.example.yaml`。它包含 SOCKS5、VLESS ENC TCP、VLESS ENC WebSocket + TLS、Shadowsocks 2017、Shadowsocks 2022、Hysteria2，以及一个 MRS 源和一个 SRS 源。密钥、UUID 和证书路径都是占位值。
+
+### `log`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `level` | string | 否 | `info` | 日志级别：`error`、`warn`、`info`、`debug`、`trace` |
+
+### `runtime`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `worker_threads` | 正整数 | 否 | 省略 | 设置后 `serve` 使用该数量的 Tokio worker。`0` 在配置校验时拒绝 |
+
+### `dns`
+
+这些字段只用于 Nuvex 自己解析 DoH 主机、`direct` 目标和上游服务器地址。SOCKS、VLESS ENC、Shadowsocks 和 Hysteria2 出站会透传目标域名。
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `doh` | string | 否 | `https://dns.google/dns-query` | 主动解析使用的 DoH HTTPS URL |
+| `bootstrap` | string 列表 | 否 | 空 | 解析 DoH 域名所用的 IP。没有有效条目时使用内置引导地址 |
+| `timeout_ms` | 整数 | 否 | `3000` | DoH 查询超时，最低按 100 毫秒处理 |
+| `retries` | 整数 | 否 | `2` | DoH 尝试次数，最低按 1 次处理 |
+| `cache_ttl_seconds` | 整数 | 否 | `300` | 主动 IP 解析缓存的固定有效期，不缓存 DNS listener 的 wire 响应 |
+| `server` | 对象 | 否 | 省略 | 省略时不绑定 DNS 端口 |
+
+### `dns.server`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `listen` | `IP:port` | 否 | `127.0.0.1:53` | UDP 与 TCP 共用的监听地址 |
+| `routes` | 对象列表 | 否 | 空 | 按顺序匹配的 DoH 上游 |
+
+### `dns.server.routes[]`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `qtypes` | 整数列表 | 否 | 省略 | 数字 QTYPE。`1` 是 A，`28` 是 AAAA。省略表示匹配任意类型 |
+| `doh` | string | 是 | 无 | 这条路由使用的 HTTPS DoH URL |
+| `bootstrap` | string 列表 | 否 | 空 | 连接该 DoH 主机所用的 IP，避免启动前递归解析 |
+| `timeout_ms` | 整数 | 否 | `3000` | 这条上游的超时，最低按 100 毫秒处理 |
+| `retries` | 整数 | 否 | `2` | 这条上游的尝试次数，最低按 1 次处理 |
+
+UDP 和 TCP 共用 `listen`。请求使用第一条匹配的 `qtypes`，省略 `qtypes` 表示兜底。QTYPE 保留原始数值，不限制为 A/AAAA。标准 IN 类请求透传应答记录、TTL 和 RDATA。无路由返回 REFUSED，上游负响应保留 RCODE，超时或其他错误返回 SERVFAIL，畸形包丢弃。示例只绑定 `127.0.0.1`。不要未经访问控制暴露公网，否则会成为开放递归解析器。EDNS(0) 选项和 DNSSEC 查询参数没有透明透传。
+
+### `inbounds[]`：`socks`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `socks` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 入站唯一标签 |
+| `listen` | IP | 否 | `0.0.0.0` | 监听地址 |
+| `port` | 整数 | 是 | 无 | 监听端口，不能为 0 |
+| `authentication` | 对象 | 否 | `method: none` | `method: none`，或 `method: password` 加 `username`、`password` |
+| `udp` | bool | 否 | `false` | `true` 才接受 `UDP ASSOCIATE` |
+| `outbound` | string | 是 | 无 | 未命中规则时使用的出站标签 |
+
+### `inbounds[]`：`vless-enc`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `vless-enc` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 入站唯一标签 |
+| `listen` | IP | 否 | `0.0.0.0` | 监听地址 |
+| `port` | 整数 | 是 | 无 | 监听端口，不能为 0 |
+| `uuid` | UUID | 是 | 无 | 只接受这个 UUID |
+| `decryption` | string | 是 | 无 | 服务端私钥串，必须与客户端 `encryption` 成对 |
+| `encryption` | string | 否 | 省略 | 仅供 `nuvex uri` 使用的客户端公钥串，不参与入站解密 |
+| `share_host` | string | 否 | 省略 | `nuvex uri` 使用的分享地址 |
+| `remark` | string | 否 | 省略 | URI 备注 |
+| `network` | `tcp` 或 `ws` | 否 | `tcp` | `ws` 时必须设置 `ws_path` |
+| `ws_path` | string | `ws` 时必填 | 省略 | 以 `/` 开头。`tcp` 时不能出现 |
+| `tls` | 对象 | 否 | 省略 | 省略表示明文。存在时先做 TLS，再做 WebSocket 或 VLESS |
+| `outbound` | string | 是 | 无 | 未命中规则时使用的出站标签 |
+
+`tls`：
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `certificate` | 文件路径 | 是 | 无 | PEM 证书链。校验时读取并确认能构成 rustls 服务端配置 |
+| `private_key` | 文件路径 | 是 | 无 | PEM 私钥 |
+| `alpn` | string 列表 | 否 | `h2`、`http/1.1` | 省略或空列表使用 Xray 的默认 ALPN。每一项必须是 1 到 255 字节 |
+
+请求版本字节只接受 Xray 当前的 `0`。响应的第一个字节回显该版本。其他版本直接关闭连接。没有 `allowInsecure` 字段，证书校验失败、握手超时和 WebSocket upgrade 失败都会关闭连接，不降级明文。
+
+### `inbounds[]`：`shadowsocks`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `shadowsocks` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 入站唯一标签 |
+| `listen` | IP | 否 | `0.0.0.0` | 监听地址 |
+| `port` | 整数 | 是 | 无 | 监听端口 |
+| `method` | string | 是 | 无 | `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` |
+| `password` | string | 是 | 无 | SS2017 是任意字符串。SS2022 是长度正确的 base64 PSK |
+| `outbound` | string | 是 | 无 | 未命中规则时使用的出站标签 |
+
+### `inbounds[]`：`hysteria2`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `hysteria2` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 入站唯一标签 |
+| `listen` | IP | 否 | `0.0.0.0` | 监听地址 |
+| `port` | 整数 | 是 | 无 | QUIC 端口 |
+| `password` | string | 是 | 无 | 认证密码 |
+| `certificate` | 文件路径 | 是 | 无 | PEM 证书 |
+| `private_key` | 文件路径 | 是 | 无 | PEM 私钥 |
+| `outbound` | string | 是 | 无 | 未命中规则时使用的出站标签 |
+
+### `outbounds[]`：`direct`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `direct` | 是 | 无 | 直接连接目标 |
+| `tag` | string | 是 | 无 | 出站唯一标签 |
+
+### `outbounds[]`：`socks`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `socks` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 出站唯一标签 |
+| `address` | string | 是 | 无 | 上游主机 |
+| `port` | 整数 | 是 | 无 | 上游端口，不能为 0 |
+| `username` | string | 否 | 空 | 与 `password` 同时为空或同时有效，长度不超过 255 |
+| `password` | string | 否 | 空 | 同上 |
+| `udp` | bool | 否 | `true` | `false` 时拒绝通过这条出站转发 UDP |
+
+### `outbounds[]`：`vless-enc`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `vless-enc` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 出站唯一标签 |
+| `address` | string | 是 | 无 | 上游主机 |
+| `port` | 整数 | 是 | 无 | 上游端口，不能为 0 |
+| `uuid` | UUID | 是 | 无 | 写进 VLESS 请求的 UUID |
+| `encryption` | string | 是 | 无 | 客户端公钥串 |
+| `network` | `tcp` 或 `ws` | 否 | `tcp` | `ws` 时必须设置 `ws_path` |
+| `ws_path` | string | `ws` 时必填 | 省略 | 以 `/` 开头。`tcp` 时不能出现 |
+| `tls` | 对象 | 否 | 省略 | 省略表示明文。存在时先 TLS，再 WebSocket 或 VLESS |
+| `mux` | bool | 否 | `false` | `true` 时每个 TCP 目标单独拨一条 command 3 连接，地址是 `v1.mux.cool`，端口 0，然后只打开 session id 1。不是多目标复用 |
+
+`tls`：
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `server_name` | DNS 名或 IP | 是 | 无 | SNI 和证书校验名称 |
+| `alpn` | string 列表 | 否 | 见右 | WebSocket 省略时为 `http/1.1`。纯 TCP 省略时为 `h2`、`http/1.1` |
+
+没有跳过证书校验的字段。出站只信任 Web PKI 根证书，自签证书不能通过这条出站。
+
+### `outbounds[]`：`shadowsocks`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `shadowsocks` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 出站唯一标签 |
+| `address` | string | 是 | 无 | 上游主机 |
+| `port` | 整数 | 是 | 无 | 上游端口 |
+| `method` | string | 是 | 无 | 与入站相同的六个方法名 |
+| `password` | string | 是 | 无 | SS2017 任意字符串，SS2022 为 base64 PSK |
+
+### `outbounds[]`：`hysteria2`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `protocol` | `hysteria2` | 是 | 无 | 协议标识 |
+| `tag` | string | 是 | 无 | 出站唯一标签 |
+| `address` | string | 是 | 无 | 上游主机 |
+| `port` | 整数 | 是 | 无 | QUIC 端口 |
+| `password` | string | 是 | 无 | 认证密码 |
+| `server_name` | DNS 名或 IP | 是 | 无 | 证书名称。只信任 Web PKI，没有自定义 CA 字段 |
+
+## 可复制示例
+
+占位密码和密钥不能用于生产。证书路径指向本机 PEM 文件，配置校验会读取 VLESS ENC 与 Hysteria2 入站证书。
 
 ```yaml
-log:
-  level: info
-# 可选 DNS resolver 仅用于 Nuvex 本地主动解析；不是 DNS 入站/监听服务。
-dns:
-  doh: https://dns.google/dns-query
-  bootstrap: ["8.8.8.8", "1.1.1.1"]
-  timeout_ms: 3000
-  retries: 2
-  # 可选 DNS 服务端规则。仅启用 server 后提供 UDP/TCP DNS。
-  server:
-    listen: 127.0.0.1:5353
-    routes:
-      - qtypes: [1, 28] # A / AAAA
-        doh: https://dns.google/dns-query
-        bootstrap: [8.8.8.8, 8.8.4.4]
-      - doh: https://cloudflare-dns.com/dns-query # 无 qtypes 时匹配其余所有类型
-        bootstrap: [1.1.1.1, 1.0.0.1]
+inbounds:
   - protocol: socks
-    tag: socks-to-vless
+    tag: socks-in
     listen: 127.0.0.1
     port: 1080
     authentication: { method: none }
     udp: true
-    outbound: vless-out
+    outbound: direct
   - protocol: vless-enc
-    tag: enc-in
+    tag: vless-wss
     listen: 0.0.0.0
     port: 443
     uuid: YOUR_UUID
     decryption: YOUR_DECRYPTION
-    network: tcp
-    outbound: socks-out
-outbounds:
-  - { protocol: direct, tag: direct }
-  - { protocol: socks, tag: socks-out, address: 127.0.0.1, port: 1080, udp: true }
-  - { protocol: vless-enc, tag: vless-out, address: example.com, port: 443,
-      uuid: YOUR_UUID, encryption: YOUR_ENCRYPTION, network: tcp }
-routing:
-  rules:
-    - { inbound: [socks-to-vless], domain: [direct.example], outbound: direct }
-```
-
-| 参数 | 含义 |
-|---|---|
-| `log.level` | 日志级别：`error`、`warn`、`info`、`debug`、`trace` |
-| `runtime.worker_threads` | 可选正整数。设置后 `serve` 使用该数量的 Tokio worker；省略时用 Tokio 多线程 runtime 的默认数量。`0` 在配置校验时拒绝 |
-| `dns.doh` | DoH HTTPS URL；仅供 Nuvex 主动解析目的地址（direct）及上游代理服务器地址，不是本地 DNS listener。SOCKS/VLESS 代理出站会透传目标域名 |
-| `dns.bootstrap` | 解析 DoH 域名所用的 IP 地址；没有有效条目时使用内置默认引导地址 |
-| `dns.timeout_ms` | DoH 查询超时，最低按 100 毫秒处理 |
-| `dns.retries` | DoH resolver 尝试次数，最低按 1 次处理 |
-| `dns.cache_ttl_seconds` | Nuvex 本地主动 IP 解析缓存的固定有效期，不缓存 DNS listener 的 wire 响应 |
-| `dns.server` | 可选 DNS listener 配置；省略时不绑定 UDP/TCP 端口，不产生服务端开销 |
-| `dns.server.listen` | DNS listener 的 `IP:port`；同端口启动 UDP 与 TCP |
-| `dns.server.routes` | DNS 上游路由顺序表；只对 DNS 服务端有效，与代理目标路由 `routing.rules` 独立 |
-| `dns.server.routes[].qtypes` | 数字 QTYPE 列表，例如 `1` 为 A、`28` 为 AAAA；省略表示匹配任意类型。首个匹配路由生效，未知 QTYPE 数字也按原值路由 |
-| `dns.server.routes[].doh` | 当前路由使用的 HTTPS DoH 上游 URL |
-| `dns.server.routes[].bootstrap` | 连接该 DoH 主机所使用的上游 IP 地址，避免启动前递归解析 |
-| `dns.server.routes[].timeout_ms` / `retries` | 该上游 resolver 的请求超时与重试次数 |
-| `inbounds[].protocol` | `socks`、`vless-enc`、`shadowsocks` 或 `hysteria2` |
-| `inbounds[].tag` | 入站唯一标签，路由规则可引用 |
-| `inbounds[].listen` | 监听 IP |
-| `inbounds[].port` | 监听端口 |
-| `inbounds[].authentication` | SOCKS5 `method: none` 或 `method: password`，后者含 `username` 和 `password` |
-| `inbounds[].udp` | 是否接受 SOCKS5 `UDP ASSOCIATE` |
-| `inbounds[].uuid` | VLESS ENC 入站接受的 UUID |
-| `inbounds[].decryption` | VLESS ENC 服务端私钥串，与客户端 `encryption` 配对 |
-| `inbounds[].encryption` | 可选的 URI 客户端公钥串，由生成向导保存，供 `nuvex uri` 使用 |
-| `inbounds[].share_host` | 可选的分享地址，供 `nuvex uri` 复现 URI |
-| `inbounds[].remark` | 可选的节点备注，供 URI 使用 |
-| `inbounds[].network` | VLESS ENC 支持 `tcp` 或 `ws`；`ws` 时必须同时设置以 `/` 开头的 `ws_path` |
-| `inbounds[].ws_path` | WebSocket 路径，仅 `network: ws` 时使用 |
-| `inbounds[].password` / `certificate` / `private_key` | Hysteria2 入站密码，以及 PEM 证书和私钥文件路径 |
-| `inbounds[].method` / `password` | Shadowsocks 入站加密方法与密码（SS2022 需为 base64 编码的 PSK） |
-| `inbounds[].outbound` | 此入站默认出站标签，形成一对一转发关系 |
-| `outbounds[].protocol` | `direct`、`socks`、`vless-enc`、`shadowsocks` 或 `hysteria2` |
-| `outbounds[].tag` | 出站唯一标签 |
-| `outbounds[].address` / `port` | SOCKS5 或 VLESS ENC 上游地址和端口 |
-| `outbounds[].username` / `password` | 可选 SOCKS5 上游用户名/密码 |
-| `outbounds[].udp` | SOCKS5 出站是否允许 UDP，默认 `true` |
-| `outbounds[].uuid` / `encryption` | 上游 VLESS ENC UUID 和客户端公钥串 |
-
-### DNS 服务端语义与边界
-
-`dns.server` 是独立于代理目标路由的 DNS listener。UDP 和 TCP 共用配置的 `listen` 端口；每个请求按第一条匹配的 `qtypes` 转发，省略 `qtypes` 表示 catch-all。使用原始数值 QTYPE，不限制为 A/AAAA；未知值保留并交给 Hickory 的通用查询接口。标准 IN 类请求透传应答记录、TTL 和 RDATA；无路由返回 REFUSED，上游负响应保留相应 RCODE，超时/其他错误返回 SERVFAIL。畸形包丢弃。该服务会为客户端执行递归解析，默认示例只绑定 `127.0.0.1`；不要未经防火墙/访问控制直接暴露公网，否则会成为开放递归解析器。EDNS(0) 选项与 DNSSEC 查询参数未做透明透传。
-
-| 字段 | 说明 |
-|---|---|
-| `routing.rules[].inbound` | 匹配的入站标签列表 |
-| `routing.rules[].domain` | 目标域名或其父域名后缀 |
-| `routing.rules[].ip` | 目标 IP 字面量精确匹配；目标若是域名，不会为此规则先解析域名 |
-| `routing.rules[].port` | 目标端口列表 |
-| `routing.rules[].outbound` | 匹配后使用的出站标签 |
-
-路由规则按声明顺序匹配，所有非空条件必须同时满足；未命中规则时使用该入站的 `outbound`。**不要用路由规则表达“一个入站多个并行协议转换”**：一个连接只会选择一个出站。
-
-## Shadowsocks 与 Hysteria2 示例
-
-```yaml
-inbounds:
+    network: ws
+    ws_path: /vless
+    tls:
+      certificate: /etc/nuvex/tls/fullchain.pem
+      private_key: /etc/nuvex/tls/privkey.pem
+    outbound: direct
   - protocol: shadowsocks
-    tag: ss-in
+    tag: ss2017-in
     listen: 0.0.0.0
     port: 8388
-    method: 2022-blake3-aes-256-gcm   # 或 aes-256-gcm、chacha20-ietf-poly1305（SS2017）
-    password: BASE64_PSK              # SS2022：base64 编码的 32 字节密钥，可用 openssl rand -base64 32 生成
+    method: aes-256-gcm
+    password: change-me
     outbound: direct
   - protocol: hysteria2
     tag: hy2-in
     listen: 0.0.0.0
-    port: 443
-    password: YOUR_PASSWORD
-    certificate: /etc/nuvex/tls/fullchain.pem   # PEM 证书文件路径
-    private_key: /etc/nuvex/tls/privkey.pem     # PEM 私钥文件路径
+    port: 4430
+    password: change-me
+    certificate: /etc/nuvex/tls/fullchain.pem
+    private_key: /etc/nuvex/tls/privkey.pem
     outbound: direct
 outbounds:
-  - protocol: shadowsocks
-    tag: ss-out
-    address: example.com
-    port: 8388
-    method: 2022-blake3-aes-256-gcm
-    password: BASE64_PSK
-  - protocol: hysteria2
-    tag: hy2-out
+  - { protocol: direct, tag: direct }
+  - protocol: vless-enc
+    tag: vless-wss-out
     address: example.com
     port: 443
-    password: YOUR_PASSWORD
-    server_name: example.com          # 必须与服务端证书的名称一致
+    uuid: YOUR_UUID
+    encryption: YOUR_ENCRYPTION
+    network: ws
+    ws_path: /vless
+    tls:
+      server_name: example.com
+    mux: false
 ```
 
-- SS2017 的 `password` 可以是任意字符串，经 `EVP_BytesToKey(MD5)` 派生主密钥。SS2022 的 `password` 必须是长度正确的 base64 PSK，否则配置校验失败。
-- Shadowsocks 2022 的身份头（EIH）未实现，多用户 SS2022 配置不可用。
-- Hysteria2 出站只信任 Web PKI 根证书，配置中没有自定义 CA 字段。因此自签证书无法通过出站校验，需要使用由公共 CA 签发的证书。
+SS2022 入站把 `method` 换成 `2022-blake3-aes-256-gcm`，`password` 换成 `openssl rand -base64 32` 的输出。Hysteria2 出站还需要 `server_name`，并且证书必须由公共 CA 签发。
 
-## TCP / UDP 与协议范围
+## 路由
 
-- 当前出站 UDP 路径尚未做会话复用，也没有正式基准；现有集成测试是正确性检查，不代表吞吐结论。
-- SOCKS5 UDP 转发为目标数据报维护地址映射；Direct UDP 按目标创建转发资源。
-- VLESS ENC UDP 使用 `command = 2` 和 Xray 相同的 XUDP `LengthPacket`：每个 payload 前有 2 字节大端长度，仍承载于 VLESS TCP 连接。
-- VLESS ENC 握手实现 `native`、`xorpub`、`random`、1-RTT 与 0-RTT 票据；记录层使用 BLAKE3 派生密钥和 AES-256-GCM / ChaCha20-Poly1305。
-- 握手失败不降级明文。VLESS ENC 支持 `network: tcp` 和 `network: ws`（WebSocket 先建立，再在其上运行 VLESS ENC 记录流）。未实现 TLS、Vision flow、Mux 和标准 VLESS `none`。
-- Shadowsocks 2022 的身份头（EIH）未实现，多用户 SS2022 部署不可用。
+规则按声明顺序匹配。一条规则里的所有非空条件必须同时满足，未命中时使用入站自己的 `outbound`。一个连接只选择一个出站。
+
+### `routing.rules[]`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `inbound` | string 列表 | 否 | 空 | 入站标签。空表示不限制入站 |
+| `domain` | string 列表 | 否 | 空 | 目标域名或父域名后缀 |
+| `ip` | string 列表 | 否 | 空 | 目标 IP 精确匹配。目标是域名时不会先解析再匹配 |
+| `port` | 整数列表 | 否 | 空 | 目标端口 |
+| `rule_set` | string 列表 | 否 | 空 | `routing.rule_sets[].name`。引用不存在的名称会在校验时失败 |
+| `outbound` | string | 是 | 无 | 命中后使用的出站标签 |
+
+### `routing.rule_sets[]`
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+|---|---|---|---|---|
+| `name` | string | 是 | 无 | 稳定名称，用于缓存文件和规则引用。不能重复，也不能包含路径分隔符 |
+| `url` | string | 是 | 无 | 只接受 `http` 或 `https`。允许 query，不允许用户名、密码和 `#fragment` |
+| `format` | `mrs` 或 `srs` | 否 | 省略 | 省略时按 body magic 识别。写了就必须与 body 一致 |
+| `interval_seconds` | 整数 | 否 | `86400` | `0` 表示不参加定期刷新 |
+| `size_limit_bytes` | 整数 | 否 | `16777216` | 下载 body 超过这个大小时，在解码前拒绝。不能为 0 |
+| `cache_dir` | 目录 | 是 | 无 | 保存 `<name>.bin` 和 `<name>.meta` |
+
+```yaml
+routing:
+  rule_sets:
+    - name: mrs-geo
+      url: https://example.com/rules/geo.mrs?version=1
+      format: mrs
+      interval_seconds: 86400
+      size_limit_bytes: 16777216
+      cache_dir: /var/lib/nuvex/rules
+    - name: srs-proxy
+      url: https://example.com/rules/proxy.srs
+      format: srs
+      interval_seconds: 0
+      size_limit_bytes: 16777216
+      cache_dir: /var/lib/nuvex/rules
+  rules:
+    - rule_set: [mrs-geo]
+      port: [443]
+      outbound: vless-wss-out
+```
+
+MRS 的 magic 是 zstd 的 `28 b5 2f fd`，SRS 的 magic 是 ASCII `SRS`。声明的 `format` 与 magic 不一致时拒绝该 body。
+
+后台刷新间隔是所有 `interval_seconds > 0` 的最小值。全部为 0 时不启动后台任务。某个源是否重新下载，仍由它自己的缓存到期时间决定。下载、超限、magic 不符或解析失败时，如果磁盘上已有上一份成功发布的缓存，就保留并继续使用那一份，同时记录 warn。只有新 body 被完整解析成功后才替换缓存。
+
+启动时调用 `load_configured`。某个源既没有缓存，下载又失败，进程启动失败。
+
+MRS 和 SRS 会保留能够表达的逻辑组合。SRS 接受域名匹配、域名关键字、目标 IP CIDR 和端口集合，并拒绝 `query_type`、`network`、`domain_regex`、`source_ip_cidr`、源端口、端口范围、进程、包名、Wi-Fi、AdGuard 域名和网络接口等不能表达的项。遇到这些项时拒绝整个 body，不忽略。
+
+## 测试状态
+
+`tests/matrix.rs` 在本地回环上覆盖 SOCKS5 与 VLESS ENC TCP 的六种入站/出站组合，每种都检查 TCP 和 UDP。它不覆盖 Shadowsocks、Hysteria2、WebSocket、TLS、mux 或规则集。
+
+单元测试覆盖：
+
+- VLESS ENC 握手、记录层、请求头和 XUDP 长度前缀。
+- 非 0 的 VLESS version 字节被拒绝，响应版本回显 0。
+- WebSocket upgrade 和 masked binary frame。
+- 本机生成证书上的 WebSocket over TLS 往返，等待有超时。
+- mux 帧编解码、超过 8192 字节的 payload，以及 UDP mux 帧被拒绝。
+- Shadowsocks 2017/2022 的编解码。
+- Hysteria2 使用本机证书的 TCP/UDP 回环。
+- 规则集容器的解析和 URL 限制。
+
+这些测试不构成与外部实现的互操作证据。出站 UDP 没有会话复用，也没有吞吐基准。
+
+## 未实现
+
+- VLESS Vision flow，以及标准 VLESS `encryption: none`。
+- 跳过 TLS 证书校验，以及 VLESS ENC、Hysteria2 的自定义 CA。
+- 多个 TCP 目标复用同一条 VLESS mux 连接。`mux: true` 仍然是每个目标一条 command 3 连接。
+- UDP over VLESS mux，以及 Xray mux 的 XUDP global id。
+- Shadowsocks 2022 的 EIH 身份头，因此多用户 SS2022 不可用。
+- SOCKS5、Shadowsocks 自己的 TLS 监听。
+- DNS listener 的 EDNS(0) 与 DNSSEC 透明透传。
+- 规则集中上一节列出的、不能表达的 SRS 谓词。
 
 ## 开发与发布
 
@@ -259,6 +446,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked --bin nuvex -- --config config.example.yaml --check
 ```
 
-集成测试 `tests/matrix.rs` 会启动本地 TCP/UDP 目标与上游节点，逐条验证 SOCKS5 与 VLESS ENC 之间的六种转换。Shadowsocks、Hysteria2 与 VLESS ENC over WebSocket 目前只有单元测试，没有矩阵测试或对端互操作测试。
-
-`nuvex-release.yml` 可通过 GitHub **Run workflow** 手动运行：`version` 填写 SemVer（例如 `1.0.1-rc.1` 或 `1.0.1`），`prerelease` 控制是否标为预发布，`target_sha` 可选指定待发布提交。工作流要求版本与 `Cargo.toml` 完全一致，两个架构均完成测试、Clippy、静态构建和打包后才上传 Release 资产。也可推送 `nuvex-v*` tag 触发同一构建和发布；含预发布后缀的 tag 自动标为预发布。
+`nuvex-release.yml` 可通过 GitHub **Run workflow** 手动运行：`version` 填写与 `Cargo.toml` 相同的 SemVer，`prerelease` 控制是否标为预发布，`target_sha` 可选指定待发布提交。工作流要求版本与 `Cargo.toml` 完全一致，两个架构均完成测试、Clippy、静态构建和打包后才上传 Release 资产。也可推送 `nuvex-v*` tag 触发同一构建和发布；含预发布后缀的 tag 自动标为预发布。

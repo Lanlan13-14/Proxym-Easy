@@ -1100,23 +1100,58 @@ impl Session {
     where
         S: AsyncReadExt + Unpin,
     {
-        if self.peer.is_none() {
-            let mut server_random = [0u8; 16];
-            self.read_raw(socket, &mut server_random).await?;
-            self.peer = Some(AeadState::new(&server_random, &self.united, self.use_aes));
-            if let Some(xor) = self.xor.as_mut() {
-                xor.inbound = Some(new_ctr(&self.united, &server_random));
-            }
-        }
-        let mut header = [0u8; 5];
-        self.read_raw(socket, &mut header).await?;
-        let length = decode_header(&header)?;
-        let mut body = vec![0u8; length];
-        self.read_raw(socket, &mut body).await?;
-        self.peer
-            .as_mut()
-            .expect("peer AEAD initialized")
-            .open(&body, &header)
+        let mut reader = RecordReader::new();
+        reader.read(self, socket).await
+    }
+
+    /// Same record as [`Self::read_record`], but `reader` keeps a partial header
+    /// or body. A dropped future can resume from those bytes instead of losing
+    /// them. `read_record` itself is not cancellation-safe.
+    pub async fn read_record_with<S>(
+        &mut self,
+        socket: &mut S,
+        reader: &mut RecordReader,
+    ) -> EncResult<Vec<u8>>
+    where
+        S: AsyncReadExt + Unpin,
+    {
+        reader.read(self, socket).await
+    }
+
+    /// Split the two AEAD directions so one task can read while another writes.
+    /// Inbound XOR state stays with the reader; outbound XOR state stays with
+    /// the writer. Neither half shares the nonce counter of the other. The
+    /// reader derives the peer key from the next 16 bytes when it is not yet
+    /// installed, using the same united key as [`Self::read_record`].
+    pub fn into_split(self) -> (SessionReader, SessionWriter) {
+        let (out_xor, in_xor) = match self.xor {
+            Some(xor) => (
+                Some(DirectionXor {
+                    cipher: xor.outbound,
+                    skip: xor.out_skip,
+                    header: xor.out_header,
+                }),
+                Some(DirectionXor {
+                    cipher: xor.inbound,
+                    skip: xor.in_skip,
+                    header: xor.in_header,
+                }),
+            ),
+            None => (None, None),
+        };
+        (
+            SessionReader {
+                united: self.united.clone(),
+                peer: self.peer,
+                use_aes: self.use_aes,
+                xor: in_xor,
+                pending: self.pending,
+            },
+            SessionWriter {
+                local: self.local,
+                xor: out_xor,
+            },
+        )
     }
 
     async fn read_raw<S>(&mut self, socket: &mut S, buffer: &mut [u8]) -> EncResult<()>
@@ -1131,6 +1166,257 @@ impl Session {
     }
 }
 
+struct DirectionXor {
+    cipher: Option<Ctr>,
+    skip: usize,
+    header: Vec<u8>,
+}
+
+impl DirectionXor {
+    fn apply(&mut self, buffer: &mut [u8], inbound: bool) {
+        let Some(cipher) = self.cipher.as_mut() else {
+            return;
+        };
+        let mut rest = buffer;
+        loop {
+            if rest.len() <= self.skip {
+                self.skip -= rest.len();
+                return;
+            }
+            rest = &mut rest[self.skip..];
+            self.skip = 0;
+            let need = 5 - self.header.len();
+            if rest.len() < need {
+                if inbound {
+                    cipher.apply_keystream(rest);
+                    self.header.extend_from_slice(rest);
+                } else {
+                    self.header.extend_from_slice(rest);
+                    cipher.apply_keystream(rest);
+                }
+                return;
+            }
+            if inbound {
+                cipher.apply_keystream(&mut rest[..need]);
+                let mut header = self.header.clone();
+                header.extend_from_slice(&rest[..need]);
+                self.skip = decode_header(&header).unwrap_or(0);
+            } else {
+                let mut header = self.header.clone();
+                header.extend_from_slice(&rest[..need]);
+                self.skip = decode_header(&header).unwrap_or(0);
+                cipher.apply_keystream(&mut rest[..need]);
+            }
+            self.header.clear();
+            rest = &mut rest[need..];
+        }
+    }
+}
+
+/// Inbound half of a [`Session`]. It owns the peer AEAD and inbound XOR state.
+pub struct SessionReader {
+    united: Vec<u8>,
+    peer: Option<AeadState>,
+    use_aes: bool,
+    xor: Option<DirectionXor>,
+    pending: Vec<u8>,
+}
+
+impl SessionReader {
+    pub async fn read_record<S>(&mut self, socket: &mut S) -> EncResult<Vec<u8>>
+    where
+        S: AsyncReadExt + Unpin,
+    {
+        let mut reader = RecordReader::new();
+        self.read_record_with(socket, &mut reader).await
+    }
+
+    pub async fn read_record_with<S>(
+        &mut self,
+        socket: &mut S,
+        reader: &mut RecordReader,
+    ) -> EncResult<Vec<u8>>
+    where
+        S: AsyncReadExt + Unpin,
+    {
+        reader.read_split(self, socket).await
+    }
+
+    pub async fn read_some<S>(&mut self, socket: &mut S, output: &mut [u8]) -> EncResult<usize>
+    where
+        S: AsyncReadExt + Unpin,
+    {
+        if self.pending.is_empty() {
+            self.pending = self.read_record(socket).await?;
+        }
+        let size = self.pending.len().min(output.len());
+        output[..size].copy_from_slice(&self.pending[..size]);
+        self.pending.drain(..size);
+        Ok(size)
+    }
+
+    async fn read_raw<S>(&mut self, socket: &mut S, buffer: &mut [u8]) -> EncResult<()>
+    where
+        S: AsyncReadExt + Unpin,
+    {
+        socket.read_exact(buffer).await?;
+        if let Some(xor) = self.xor.as_mut() {
+            xor.apply(buffer, true);
+        }
+        Ok(())
+    }
+}
+
+/// Outbound half of a [`Session`]. It owns the local AEAD and outbound XOR state.
+pub struct SessionWriter {
+    local: AeadState,
+    xor: Option<DirectionXor>,
+}
+
+impl SessionWriter {
+    pub async fn write_record<S>(&mut self, socket: &mut S, plaintext: &[u8]) -> EncResult<()>
+    where
+        S: AsyncWriteExt + Unpin,
+    {
+        if plaintext.is_empty() {
+            return Ok(());
+        }
+        for chunk in plaintext.chunks(MAX_PLAINTEXT) {
+            let mut record = encode_header(chunk.len() + 16).to_vec();
+            let mut body = chunk.to_vec();
+            self.local.seal_in_place(&mut body, &record);
+            record.extend_from_slice(&body);
+            if let Some(xor) = self.xor.as_mut() {
+                xor.apply(&mut record, false);
+            }
+            socket.write_all(&record).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Bytes of one inbound record that survived a cancelled read.
+///
+/// The XOR keystream and AEAD nonce advance only for bytes that were actually
+/// taken from the socket, so resuming does not replay or skip ciphertext.
+#[derive(Default)]
+pub struct RecordReader {
+    server_random: Vec<u8>,
+    header: Vec<u8>,
+    body: Vec<u8>,
+    body_len: Option<usize>,
+}
+
+impl RecordReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn read<S>(&mut self, session: &mut Session, socket: &mut S) -> EncResult<Vec<u8>>
+    where
+        S: AsyncReadExt + Unpin,
+    {
+        if session.peer.is_none() {
+            while self.server_random.len() < 16 {
+                let mut byte = [0u8; 1];
+                session.read_raw(socket, &mut byte).await?;
+                self.server_random.push(byte[0]);
+            }
+            install_peer(
+                &self.server_random,
+                &session.united,
+                session.use_aes,
+                &mut session.peer,
+                session.xor.as_mut().map(|xor| &mut xor.inbound),
+            );
+        }
+        while self.header.len() < 5 {
+            let mut byte = [0u8; 1];
+            session.read_raw(socket, &mut byte).await?;
+            self.header.push(byte[0]);
+        }
+        if self.body_len.is_none() {
+            self.body_len = Some(decode_header(&self.header)?);
+        }
+        let length = self.body_len.unwrap();
+        while self.body.len() < length {
+            let mut byte = [0u8; 1];
+            session.read_raw(socket, &mut byte).await?;
+            self.body.push(byte[0]);
+        }
+        let plain = session
+            .peer
+            .as_mut()
+            .expect("peer AEAD initialized")
+            .open(&self.body, &self.header)?;
+        self.header.clear();
+        self.body.clear();
+        self.body_len = None;
+        Ok(plain)
+    }
+
+    async fn read_split<S>(
+        &mut self,
+        session: &mut SessionReader,
+        socket: &mut S,
+    ) -> EncResult<Vec<u8>>
+    where
+        S: AsyncReadExt + Unpin,
+    {
+        if session.peer.is_none() {
+            while self.server_random.len() < 16 {
+                let mut byte = [0u8; 1];
+                session.read_raw(socket, &mut byte).await?;
+                self.server_random.push(byte[0]);
+            }
+            install_peer(
+                &self.server_random,
+                &session.united,
+                session.use_aes,
+                &mut session.peer,
+                session.xor.as_mut().map(|xor| &mut xor.cipher),
+            );
+        }
+        while self.header.len() < 5 {
+            let mut byte = [0u8; 1];
+            session.read_raw(socket, &mut byte).await?;
+            self.header.push(byte[0]);
+        }
+        if self.body_len.is_none() {
+            self.body_len = Some(decode_header(&self.header)?);
+        }
+        let length = self.body_len.unwrap();
+        while self.body.len() < length {
+            let mut byte = [0u8; 1];
+            session.read_raw(socket, &mut byte).await?;
+            self.body.push(byte[0]);
+        }
+        let plain = session
+            .peer
+            .as_mut()
+            .expect("peer AEAD initialized")
+            .open(&self.body, &self.header)?;
+        self.header.clear();
+        self.body.clear();
+        self.body_len = None;
+        Ok(plain)
+    }
+}
+
+fn install_peer(
+    server_random: &[u8],
+    united: &[u8],
+    use_aes: bool,
+    peer: &mut Option<AeadState>,
+    inbound_cipher: Option<&mut Option<Ctr>>,
+) {
+    let server_random = <[u8; 16]>::try_from(server_random).expect("16 server random bytes");
+    *peer = Some(AeadState::new(&server_random, united, use_aes));
+    if let Some(cipher) = inbound_cipher {
+        *cipher = Some(new_ctr(united, &server_random));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VlessRequest {
     pub uuid: [u8; 16],
@@ -1138,6 +1424,7 @@ pub struct VlessRequest {
     pub address: String,
     pub port: u16,
 }
+pub const VERSION: u8 = 0;
 pub const COMMAND_TCP: u8 = 1;
 pub const COMMAND_UDP: u8 = 2;
 
@@ -1158,30 +1445,48 @@ impl VlessRequest {
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
-        out.push(0);
+        out.push(VERSION);
         out.extend_from_slice(&self.uuid);
         out.push(0);
         out.push(self.command);
-        write_address(&mut out, &self.address, self.port);
+        if self.command != crate::vless_mux::COMMAND_MUX {
+            write_address(&mut out, &self.address, self.port);
+        }
         out
     }
     pub fn decode(bytes: &[u8]) -> EncResult<(Self, usize)> {
         if bytes.len() < 19 {
             return Err(EncError::Record("VLESS request is truncated".into()));
         }
-        if bytes[0] != 0 {
-            return Err(EncError::Record("unsupported VLESS version".into()));
+        if bytes[0] != VERSION {
+            return Err(EncError::Record(format!(
+                "unsupported VLESS version {}",
+                bytes[0]
+            )));
         }
         let uuid = <[u8; 16]>::try_from(&bytes[1..17]).unwrap();
         let command_at = 18 + usize::from(bytes[17]);
         if bytes.len() <= command_at {
             return Err(EncError::Record("VLESS command is missing".into()));
         }
+        let command = bytes[command_at];
+        if command == crate::vless_mux::COMMAND_MUX {
+            // Xray sends no address for command 3; the mux frames start right after the command byte.
+            return Ok((
+                Self {
+                    uuid,
+                    command,
+                    address: String::new(),
+                    port: 0,
+                },
+                command_at + 1,
+            ));
+        }
         let (address, port, consumed) = read_address(&bytes[command_at + 1..])?;
         Ok((
             Self {
                 uuid,
-                command: bytes[command_at],
+                command,
                 address,
                 port,
             },
@@ -1191,10 +1496,10 @@ impl VlessRequest {
 }
 
 pub fn encode_response() -> [u8; 2] {
-    [0, 0]
+    [VERSION, 0]
 }
 pub fn decode_response(bytes: &[u8]) -> EncResult<usize> {
-    if bytes.len() < 2 || bytes[0] != 0 {
+    if bytes.len() < 2 || bytes[0] != VERSION {
         return Err(EncError::Record("invalid VLESS response".into()));
     }
     Ok(2 + usize::from(bytes[1]))
@@ -1415,9 +1720,38 @@ mod tests {
     fn vless_header_round_trip() {
         let request = VlessRequest::tcp([7; 16], "example.com", 443);
         let encoded = request.encode();
+        assert_eq!(encoded[0], VERSION);
         let (decoded, consumed) = VlessRequest::decode(&encoded).unwrap();
         assert_eq!(consumed, encoded.len());
         assert_eq!(decoded, request);
+        let mut rejected = encoded.clone();
+        rejected[0] = 1;
+        assert!(VlessRequest::decode(&rejected)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported VLESS version"));
+        assert_eq!(encode_response(), [VERSION, 0]);
+        assert!(decode_response(&[1, 0]).is_err());
+        let mux = VlessRequest {
+            uuid: [7; 16],
+            command: crate::vless_mux::COMMAND_MUX,
+            address: String::new(),
+            port: 0,
+        };
+        let encoded = mux.encode();
+        assert_eq!(encoded.len(), 19);
+        assert_eq!(encoded[0], VERSION);
+        assert_eq!(encoded[18], crate::vless_mux::COMMAND_MUX);
+        let (decoded, consumed) = VlessRequest::decode(&encoded).unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded, mux);
+        let mut followed = encoded.clone();
+        followed.extend_from_slice(&[9, 9]);
+        let (decoded, consumed) = VlessRequest::decode(&followed).unwrap();
+        assert_eq!(
+            (consumed, decoded.command),
+            (19, crate::vless_mux::COMMAND_MUX)
+        );
     }
     #[tokio::test]
     async fn encrypted_session_round_trip() {

@@ -171,7 +171,23 @@ pub struct VlessEncInbound {
     /// Required and path-absolute when `network` is `ws`; ignored for TCP only if absent.
     #[serde(default)]
     pub ws_path: Option<String>,
+    /// Present only when this listener terminates TLS before the VLESS stream.
+    #[serde(default)]
+    pub tls: Option<VlessTlsInbound>,
     pub outbound: String,
+}
+
+/// Server certificate used after TCP accept and before WebSocket or VLESS.
+///
+/// `alpn` omitted means `h2` and `http/1.1`, which is Xray's empty
+/// `NextProtocol` default in `transport/internet/tls/config.go`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessTlsInbound {
+    pub certificate: String,
+    pub private_key: String,
+    #[serde(default)]
+    pub alpn: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -261,6 +277,26 @@ pub struct VlessEncOutbound {
     /// Required and path-absolute when `network` is `ws`.
     #[serde(default)]
     pub ws_path: Option<String>,
+    /// Present only when the dialer speaks TLS before WebSocket or VLESS.
+    #[serde(default)]
+    pub tls: Option<VlessTlsOutbound>,
+    /// Send Xray command 3 (`v1.mux.cool`) instead of one target per connection.
+    /// UDP targets are rejected. The default is one TCP target per connection.
+    #[serde(default)]
+    pub mux: bool,
+}
+
+/// Client TLS settings. There is no option to skip certificate verification.
+///
+/// `server_name` is the Xray `serverName` (SNI and certificate identity).
+/// `alpn` omitted means `http/1.1` for WebSocket and `h2`, `http/1.1` for raw
+/// TCP, matching `websocket/dialer.go` and `GetTLSConfig`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessTlsOutbound {
+    pub server_name: String,
+    #[serde(default)]
+    pub alpn: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -416,6 +452,10 @@ impl Config {
                             )));
                         }
                     }
+                    if let Some(tls) = &v.tls {
+                        validate_vless_tls_files(&v.tag, &tls.certificate, &tls.private_key)?;
+                        validate_alpn(&v.tag, &tls.alpn)?;
+                    }
                     (
                         v.tag.as_str(),
                         v.listen.as_str(),
@@ -525,6 +565,17 @@ impl Config {
                                 "{tag}: network must be tcp or ws"
                             )));
                         }
+                    }
+                    if let Some(tls) = &v.tls {
+                        if tls.server_name.is_empty()
+                            || (tls.server_name.parse::<std::net::IpAddr>().is_err()
+                                && !valid_dns_name(&tls.server_name))
+                        {
+                            return Err(invalid(format!(
+                                "{tag}: tls.server_name must be a DNS name or IP address"
+                            )));
+                        }
+                        validate_alpn(tag, &tls.alpn)?;
                     }
                 }
             }
@@ -676,6 +727,33 @@ fn check_auth(auth: &SocksAuth) -> Result<(), ConfigError> {
 
 fn invalid(error: impl ToString) -> ConfigError {
     ConfigError::Invalid(error.to_string())
+}
+
+fn validate_vless_tls_files(
+    tag: &str,
+    certificate: &str,
+    private_key: &str,
+) -> Result<(), ConfigError> {
+    let cert = std::fs::read(certificate)
+        .map_err(|error| invalid(format!("{tag}: cannot read certificate: {error}")))?;
+    let key = std::fs::read(private_key)
+        .map_err(|error| invalid(format!("{tag}: cannot read private key: {error}")))?;
+    let certificates = crate::vless_tls::load_certificate_chain(&cert).map_err(invalid)?;
+    let key = crate::vless_tls::load_private_key(&key).map_err(invalid)?;
+    crate::vless_tls::server_config(certificates, key, None).map_err(invalid)?;
+    Ok(())
+}
+
+fn validate_alpn(tag: &str, alpn: &[String]) -> Result<(), ConfigError> {
+    if alpn
+        .iter()
+        .any(|value| value.is_empty() || value.len() > 255)
+    {
+        return Err(invalid(format!(
+            "{tag}: each tls.alpn value must be 1 to 255 bytes"
+        )));
+    }
+    Ok(())
 }
 
 pub fn default_path() -> PathBuf {

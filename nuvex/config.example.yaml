@@ -1,8 +1,12 @@
-# nuvex 单文件配置。
+# nuvex 单文件配置。所有字段都在 deny_unknown_fields 下，未知字段会被拒绝。
+# 密钥、UUID、证书路径都是占位值，部署前必须替换。
 # TCP 拥塞控制、缓冲区和其它 socket 参数不在这里设置，全部交给操作系统。
 
 log:
   level: info                 # error、warn、info、debug、trace
+
+runtime:
+  worker_threads: 2           # 可省略。省略时使用 Tokio 默认 worker 数；0 会被拒绝
 
 dns:
   # 本地主动解析和上游解析。只有显式配置 server 才会启动 DNS listener。
@@ -11,55 +15,88 @@ dns:
   timeout_ms: 3000
   retries: 2
   cache_ttl_seconds: 300
-  # server 是可选项，省略时纯代理转换不启用 DNS 监听。
-  # server:
-  #   listen: 127.0.0.1:5353 # UDP 与 TCP 使用同一端口
-  #   routes:
-  #     - qtypes: [1, 28] # A、AAAA 由 Google DoH 处理
-  #       doh: https://dns.google/dns-query
-  #       bootstrap: [8.8.8.8, 8.8.4.4]
-  #     - doh: https://cloudflare-dns.com/dns-query # 未写 qtypes 的兜底路由
-  #       bootstrap: [1.1.1.1, 1.0.0.1]
+  server:
+    listen: 127.0.0.1:5353    # UDP 与 TCP 使用同一端口
+    routes:
+      - qtypes: [1, 28]       # A、AAAA 由 Google DoH 处理
+        doh: https://dns.google/dns-query
+        bootstrap: [8.8.8.8, 8.8.4.4]
+        timeout_ms: 3000
+        retries: 2
+      - doh: https://cloudflare-dns.com/dns-query # 未写 qtypes 的兜底路由
+        bootstrap: [1.1.1.1, 1.0.0.1]
 
 inbounds:
-  # 本地 SOCKS5，按 routing 纯转换为 VLESS ENC 出站。
+  # 本地 SOCKS5，按 routing 转到默认出站。
   - protocol: socks
-    tag: socks-to-vless
+    tag: socks-in
     listen: 127.0.0.1
     port: 1080
     authentication:
-      method: none            # 或 method: password / username / password
-    udp: false
-    outbound: vless-out
-
-  # 完整 SOCKS5 服务，默认直连；规则仍可把部分目标转到 ENC 出站。
-  - protocol: socks
-    tag: socks-server
-    listen: 0.0.0.0
-    port: 1081
-    authentication:
-      method: password
-      username: user
-      password: pass
-    udp: true                 # UDP ASSOCIATE；direct 直连，vless-enc 使用 XUDP
+      method: none            # 或 method: password，并提供 username / password
+    udp: true                 # UDP ASSOCIATE；false 时拒绝 UDP
     outbound: direct
 
-  # VLESS ENC 服务入站。decryption 是服务端私钥串。
+  # VLESS ENC over TCP。decryption 是服务端私钥串。
   - protocol: vless-enc
-    tag: vless-in
+    tag: vless-tcp
     listen: 0.0.0.0
     port: 443
-    uuid: 11111111-1111-4111-8111-111111111111
+    uuid: 11111111-1111-4111-8111-111111111111          # 占位 UUID
     # 32 字节示例私钥，仅用于通过配置校验；部署时用 deploy.sh generate 替换。
     decryption: mlkem768x25519plus.xorpub.600s.tAz9-TEQfenWHNhiRfhv1wrJ3WJANcXoiVSH_9aitxA
     network: tcp
+    outbound: direct
+
+  # VLESS ENC over WebSocket + TLS。顺序是 TCP、TLS、WebSocket、VLESS ENC。
+  # certificate 与 private_key 必须是已经存在的 PEM 文件。
+  - protocol: vless-enc
+    tag: vless-wss
+    listen: 0.0.0.0
+    port: 8443
+    uuid: 11111111-1111-4111-8111-111111111111
+    decryption: mlkem768x25519plus.xorpub.600s.tAz9-TEQfenWHNhiRfhv1wrJ3WJANcXoiVSH_9aitxA
+    network: ws
+    ws_path: /vless           # 必须以 / 开头
+    tls:
+      certificate: /etc/nuvex/tls/fullchain.pem   # 占位路径：PEM 证书
+      private_key: /etc/nuvex/tls/privkey.pem     # 占位路径：PEM 私钥
+      # alpn 可省略。省略时服务端提供 h2 与 http/1.1。
+    outbound: direct
+
+  # Shadowsocks 2017（SIP004）。password 是任意字符串。
+  - protocol: shadowsocks
+    tag: ss2017-in
+    listen: 0.0.0.0
+    port: 8388
+    method: aes-256-gcm       # 或 aes-128-gcm、chacha20-ietf-poly1305
+    password: change-me       # 占位密码
+    outbound: direct
+
+  # Shadowsocks 2022（SIP022）。password 必须是长度正确的 base64 PSK。
+  # 不实现 EIH，因此不能用于多用户 SS2022。
+  - protocol: shadowsocks
+    tag: ss2022-in
+    listen: 0.0.0.0
+    port: 8389
+    method: 2022-blake3-aes-256-gcm
+    password: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=  # 占位：32 字节 base64
+    outbound: direct
+
+  # Hysteria2。certificate 与 private_key 是 PEM 文件路径。
+  - protocol: hysteria2
+    tag: hy2-in
+    listen: 0.0.0.0
+    port: 4430
+    password: change-me       # 占位密码
+    certificate: /etc/nuvex/tls/fullchain.pem
+    private_key: /etc/nuvex/tls/privkey.pem
     outbound: direct
 
 outbounds:
   - protocol: direct
     tag: direct
 
-  # 一个 VLESS ENC 入站可通过 outbound: socks-out 对应一个 SOCKS5 出站。
   - protocol: socks
     tag: socks-out
     address: 127.0.0.1
@@ -68,24 +105,73 @@ outbounds:
     password: ""
     udp: true
 
-  # encryption 是客户端公钥串，必须与服务端 decryption 成对。
+  # VLESS ENC over TCP。encryption 必须与对端 decryption 成对。
   - protocol: vless-enc
-    tag: vless-out
+    tag: vless-tcp-out
     address: example.com
     port: 443
     uuid: 11111111-1111-4111-8111-111111111111
     # 对应上面示例私钥的 X25519 公钥；生产配置必须成对重新生成。
     encryption: mlkem768x25519plus.xorpub.0rtt.cnTZEsFNM3ZVVP0wsuk3aFH5AZe6Dwe5S4Od1uuZB0Y
     network: tcp
+    mux: false                # true 时每个 TCP 目标单独发 command 3（v1.mux.cool）。UDP over mux 会被拒绝
+
+  # VLESS ENC over WebSocket + TLS。没有跳过证书校验的选项。
+  - protocol: vless-enc
+    tag: vless-wss-out
+    address: example.com
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    encryption: mlkem768x25519plus.xorpub.0rtt.cnTZEsFNM3ZVVP0wsuk3aFH5AZe6Dwe5S4Od1uuZB0Y
+    network: ws
+    ws_path: /vless
+    tls:
+      server_name: example.com          # SNI，也是证书名称
+      alpn: ["http/1.1"]                # 可省略；ws 省略时也是 http/1.1
+
+  - protocol: shadowsocks
+    tag: ss2017-out
+    address: example.com
+    port: 8388
+    method: aes-256-gcm
+    password: change-me
+
+  - protocol: shadowsocks
+    tag: ss2022-out
+    address: example.com
+    port: 8389
+    method: 2022-blake3-aes-256-gcm
+    password: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+
+  - protocol: hysteria2
+    tag: hy2-out
+    address: example.com
+    port: 443
+    password: change-me
+    server_name: example.com  # 必须与公共 CA 证书名称一致；没有自定义 CA 字段
 
 routing:
+  rule_sets:
+    # 占位 URL。启动时若缓存不存在且下载失败，进程不会启动。
+    - name: mrs-geo
+      url: https://example.com/rules/geo.mrs?version=1
+      format: mrs              # 可省略；省略时按 body magic 识别
+      interval_seconds: 86400  # 0 表示不定期刷新
+      size_limit_bytes: 16777216
+      cache_dir: /var/lib/nuvex/rules
+    - name: srs-proxy
+      url: https://example.com/rules/proxy.srs
+      format: srs
+      interval_seconds: 86400
+      size_limit_bytes: 16777216
+      cache_dir: /var/lib/nuvex/rules
   rules:
-    - inbound: [socks-to-vless]
+    # 同一条规则里的非空条件是 AND。rule_set 引用上面的 name。
+    - inbound: [socks-in]
       domain: [direct.example]
       outbound: direct
-    - inbound: [socks-server]
-      domain: [proxy.example]
+    - rule_set: [mrs-geo, srs-proxy]
       port: [443]
-      outbound: vless-out
+      outbound: vless-wss-out
     - ip: [192.0.2.10]
-      outbound: vless-out
+      outbound: vless-tcp-out

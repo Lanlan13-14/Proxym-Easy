@@ -11,6 +11,8 @@ pub mod shadowsocks;
 pub mod socks5;
 pub mod tui;
 pub mod vless_enc;
+pub mod vless_mux;
+pub mod vless_tls;
 pub mod vless_ws;
 
 pub use config::Config;
@@ -87,6 +89,10 @@ async fn serve_inbound(
                 ),
                 _ => return Err("unsupported VLESS transport".into()),
             };
+            let tls = match inbound.tls.as_ref() {
+                Some(tls) => Some(load_vless_server_tls(tls)?),
+                None => None,
+            };
             let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port)).await?;
             info!(tag = %inbound.tag, local = %listener.local_addr()?, "VLESS ENC inbound listening");
             loop {
@@ -100,16 +106,31 @@ async fn serve_inbound(
                         let config = Arc::clone(&config);
                         let tag = inbound.tag.clone();
                         let websocket_path = websocket_path.clone();
+                        let tls = tls.clone();
                         tokio::spawn(async move {
-                            let result = async {
-                                if let Some(path) = websocket_path.as_deref() {
-                                    let stream = vless_ws::WsStream::server_accept(stream, path).await?;
-                                    handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
-                                } else {
-                                    handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
-                                }
-                            }
+                            let result = tokio::time::timeout(
+                                vless_tls::HANDSHAKE_TIMEOUT,
+                                accept_vless_inbound(stream, websocket_path, tls),
+                            )
                             .await;
+                            let result = match result {
+                                Ok(Ok(accepted)) => match accepted {
+                                    AcceptedVless::Plain(stream) => {
+                                        handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
+                                    }
+                                    AcceptedVless::Tls(stream) => {
+                                        handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
+                                    }
+                                    AcceptedVless::Ws(stream) => {
+                                        handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
+                                    }
+                                    AcceptedVless::Wss(stream) => {
+                                        handle_vless(stream, peer, tag, uuid, server, dns, router, config).await
+                                    }
+                                },
+                                Ok(Err(error)) => Err(error),
+                                Err(_) => Err("VLESS transport handshake timed out".into()),
+                            };
                             if let Err(error) = result {
                                 warn!(%error, "VLESS ENC connection closed");
                             }
@@ -160,9 +181,51 @@ async fn handle_socks(
     Ok(())
 }
 
+enum AcceptedVless {
+    Plain(TcpStream),
+    Tls(vless_tls::TlsStream<TcpStream>),
+    Ws(vless_ws::WsStream<TcpStream>),
+    Wss(vless_ws::WsStream<vless_tls::TlsStream<TcpStream>>),
+}
+
+fn load_vless_server_tls(
+    tls: &crate::config::VlessTlsInbound,
+) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    let certificate = std::fs::read(&tls.certificate)?;
+    let private_key = std::fs::read(&tls.private_key)?;
+    let certificates = vless_tls::load_certificate_chain(&certificate)?;
+    let key = vless_tls::load_private_key(&private_key)?;
+    let alpn = (!tls.alpn.is_empty()).then_some(tls.alpn.as_slice());
+    Ok(vless_tls::server_config(certificates, key, alpn)?)
+}
+
+async fn accept_vless_inbound(
+    stream: TcpStream,
+    websocket_path: Option<String>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Result<AcceptedVless, Box<dyn std::error::Error + Send + Sync>> {
+    match (websocket_path, tls) {
+        (None, None) => Ok(AcceptedVless::Plain(stream)),
+        (None, Some(config)) => Ok(AcceptedVless::Tls(
+            vless_tls::TlsStream::server_handshake(stream, config).await?,
+        )),
+        (Some(path), None) => Ok(AcceptedVless::Ws(
+            vless_ws::WsStream::server_accept(stream, &path).await?,
+        )),
+        (Some(path), Some(config)) => {
+            let stream = vless_tls::TlsStream::server_handshake(stream, config).await?;
+            Ok(AcceptedVless::Wss(
+                vless_ws::WsStream::server_accept(stream, &path).await?,
+            ))
+        }
+    }
+}
+
 enum VlessTransport {
     Tcp(TcpStream),
+    Tls(vless_tls::TlsStream<TcpStream>),
     Ws(vless_ws::WsStream<TcpStream>),
+    Wss(vless_ws::WsStream<vless_tls::TlsStream<TcpStream>>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,6 +253,17 @@ where
     let (request, consumed) = VlessRequest::decode(&header)?;
     if request.uuid != expected_uuid {
         return Err("VLESS UUID rejected".into());
+    }
+    if request.command == vless_mux::COMMAND_MUX {
+        return serve_vless_mux(
+            client,
+            session,
+            header[consumed..].to_vec(),
+            dns,
+            router,
+            inbound,
+        )
+        .await;
     }
     if request.command != COMMAND_TCP && request.command != vless_enc::COMMAND_UDP {
         return Err("unsupported VLESS command".into());
@@ -235,6 +309,198 @@ where
     .await
 }
 
+struct MuxChild {
+    outgoing: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
+const MUX_CHILD_QUEUE: usize = 8;
+
+enum MuxUplink {
+    Data(Vec<u8>),
+    End,
+}
+
+async fn serve_vless_mux<S>(
+    client: S,
+    session: Session,
+    mut pending: Vec<u8>,
+    dns: Arc<DnsClient>,
+    router: Router,
+    inbound: String,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::sync::mpsc;
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut reader_half, mut writer_half) = session.into_split();
+    writer_half
+        .write_record(&mut client_write, &vless_enc::encode_response())
+        .await?;
+    let mut children: HashMap<u16, MuxChild> = HashMap::new();
+    let (events_tx, mut events_rx) = mpsc::channel::<(u16, Vec<u8>)>(MUX_CHILD_QUEUE);
+    let (records_tx, mut records_rx) = mpsc::channel::<Vec<u8>>(MUX_CHILD_QUEUE);
+    tokio::spawn(async move {
+        let mut reader = vless_enc::RecordReader::new();
+        loop {
+            match reader_half
+                .read_record_with(&mut client_read, &mut reader)
+                .await
+            {
+                Ok(record) => {
+                    if records_tx.send(record).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    loop {
+        while let Some(frame) = next_mux_frame(&mut pending).await? {
+            match frame.status {
+                vless_mux::STATUS_NEW => {
+                    if frame.network == Some(vless_mux::NETWORK_UDP) {
+                        return Err("mux UDP is not implemented and is rejected".into());
+                    }
+                    if children.len() >= vless_mux::MAX_SESSIONS {
+                        return Err("mux session limit reached".into());
+                    }
+                    if children.contains_key(&frame.session_id) {
+                        return Err("mux session id is already open".into());
+                    }
+                    let address = frame.address.ok_or("mux target is missing")?;
+                    let port = frame.port.ok_or("mux port is missing")?;
+                    let destination = Destination {
+                        host: address,
+                        port,
+                    };
+                    let outbound = router.select(&inbound, &destination).clone();
+                    let remote = open_outbound_public(&outbound, &destination, &dns).await?;
+                    let (outgoing, incoming) = mpsc::channel::<MuxUplink>(MUX_CHILD_QUEUE);
+                    if !frame.payload.is_empty()
+                        && outgoing.try_send(MuxUplink::Data(frame.payload)).is_err()
+                    {
+                        return Err("mux session queue is full".into());
+                    }
+                    children.insert(
+                        frame.session_id,
+                        MuxChild {
+                            outgoing: outgoing.clone(),
+                        },
+                    );
+                    let events = events_tx.clone();
+                    let id = frame.session_id;
+                    tokio::spawn(async move {
+                        drive_mux_child(id, remote, incoming, events).await;
+                    });
+                }
+                vless_mux::STATUS_KEEP if frame.option & vless_mux::OPTION_DATA != 0 => {
+                    let Some(child) = children.get(&frame.session_id) else {
+                        continue;
+                    };
+                    if child
+                        .outgoing
+                        .try_send(MuxUplink::Data(frame.payload))
+                        .is_err()
+                    {
+                        return Err("mux session queue is full".into());
+                    }
+                }
+                vless_mux::STATUS_END => {
+                    if let Some(child) = children.remove(&frame.session_id) {
+                        let _ = child.outgoing.try_send(MuxUplink::End);
+                    }
+                }
+                vless_mux::STATUS_KEEPALIVE | vless_mux::STATUS_KEEP => {}
+                _ => return Err("unknown mux status".into()),
+            }
+        }
+        tokio::select! {
+            record = records_rx.recv() => {
+                let Some(record) = record else { break };
+                pending.extend(record);
+            }
+            event = events_rx.recv() => {
+                let Some((id, bytes)) = event else { break };
+                if bytes.is_empty() {
+                    children.remove(&id);
+                    let frame = vless_mux::MuxFrame::end(id, false);
+                    writer_half
+                        .write_record(&mut client_write, &frame.encode()?)
+                        .await?;
+                } else {
+                    for chunk in bytes.chunks(vless_mux::MAX_PAYLOAD) {
+                        let frame = vless_mux::MuxFrame::data(id, chunk)?;
+                        writer_half
+                            .write_record(&mut client_write, &frame.encode()?)
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One task owns the remote connection, so a blocked read cannot hold a lock
+/// that the matching write needs.
+async fn drive_mux_child(
+    id: u16,
+    mut remote: RemoteLink,
+    mut incoming: tokio::sync::mpsc::Receiver<MuxUplink>,
+    events: tokio::sync::mpsc::Sender<(u16, Vec<u8>)>,
+) {
+    loop {
+        tokio::select! {
+            uplink = incoming.recv() => {
+                match uplink {
+                    Some(MuxUplink::Data(bytes)) => {
+                        if remote.write(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(MuxUplink::End) | None => break,
+                }
+            }
+            read = remote.read() => {
+                match read {
+                    Ok(Some(bytes)) if !bytes.is_empty() => {
+                        if events.send((id, bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = events.send((id, Vec::new())).await;
+}
+
+async fn next_mux_frame(
+    pending: &mut Vec<u8>,
+) -> Result<Option<vless_mux::MuxFrame>, vless_enc::EncError> {
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let mut cursor = std::io::Cursor::new(pending.as_slice());
+    match vless_mux::read_frame(&mut cursor).await {
+        Ok(frame) => {
+            let consumed = cursor.position() as usize;
+            pending.drain(..consumed);
+            Ok(Some(frame))
+        }
+        Err(vless_enc::EncError::Io(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn relay_vless_xudp<S>(
     mut client: S,
     mut session: Session,
@@ -270,11 +536,10 @@ where
             let encoded =
                 vless_enc::VlessRequest::udp(request_id, &request.address, request.port).encode();
             let accepted = match &mut stream {
-                VlessTransport::Tcp(stream) => {
-                    remote_session.write_record(stream, &encoded).await?;
-                    remote_session.read_record(stream).await?
-                }
-                VlessTransport::Ws(stream) => {
+                VlessTransport::Tcp(stream)
+                | VlessTransport::Tls(stream)
+                | VlessTransport::Ws(stream)
+                | VlessTransport::Wss(stream) => {
                     remote_session.write_record(stream, &encoded).await?;
                     remote_session.read_record(stream).await?
                 }
@@ -288,10 +553,10 @@ where
                     let (payload, consumed) = vless_enc::decode_xudp_packet(&pending)?;
                     let encoded = vless_enc::encode_xudp_packet(&payload)?;
                     match &mut stream {
-                        VlessTransport::Tcp(stream) => {
-                            remote_session.write_record(stream, &encoded).await?
-                        }
-                        VlessTransport::Ws(stream) => {
+                        VlessTransport::Tcp(stream)
+                        | VlessTransport::Tls(stream)
+                        | VlessTransport::Ws(stream)
+                        | VlessTransport::Wss(stream) => {
                             remote_session.write_record(stream, &encoded).await?
                         }
                     }
@@ -304,8 +569,10 @@ where
                     }
                     response = async {
                         match &mut stream {
-                            VlessTransport::Tcp(stream) => remote_session.read_record(stream).await,
-                            VlessTransport::Ws(stream) => remote_session.read_record(stream).await,
+                            VlessTransport::Tcp(stream)
+                            | VlessTransport::Tls(stream)
+                            | VlessTransport::Ws(stream)
+                            | VlessTransport::Wss(stream) => remote_session.read_record(stream).await,
                         }
                     } => response?,
                 };
@@ -403,8 +670,10 @@ impl RemoteLink {
                 return Err("TCP bytes cannot be written to a UDP outbound".into())
             }
             Self::Encrypted { stream, session } => match stream {
-                VlessTransport::Tcp(stream) => session.write_record(stream, bytes).await?,
-                VlessTransport::Ws(stream) => session.write_record(stream, bytes).await?,
+                VlessTransport::Tcp(stream)
+                | VlessTransport::Tls(stream)
+                | VlessTransport::Ws(stream)
+                | VlessTransport::Wss(stream) => session.write_record(stream, bytes).await?,
             },
             Self::Shadowsocks { stream, codec } => {
                 stream.write_all(&codec.encode(bytes)?).await?;
@@ -453,8 +722,10 @@ impl RemoteLink {
             }
             Self::Encrypted { stream, session } => {
                 let record = match stream {
-                    VlessTransport::Tcp(stream) => session.read_record(stream).await?,
-                    VlessTransport::Ws(stream) => session.read_record(stream).await?,
+                    VlessTransport::Tcp(stream)
+                    | VlessTransport::Tls(stream)
+                    | VlessTransport::Ws(stream)
+                    | VlessTransport::Wss(stream) => session.read_record(stream).await?,
                 };
                 return Ok((!record.is_empty()).then_some(record));
             }
@@ -717,6 +988,23 @@ async fn read_socks_udp(
     Ok(Some((host, port, payload)))
 }
 
+fn encode_mux_request(request: &VlessRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19);
+    out.push(vless_enc::VERSION);
+    out.extend_from_slice(&request.uuid);
+    out.push(0);
+    out.push(vless_mux::COMMAND_MUX);
+    out
+}
+
+fn vless_client_tls(
+    tls: &crate::config::VlessTlsOutbound,
+    websocket: bool,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    let alpn = (!tls.alpn.is_empty()).then_some(tls.alpn.as_slice());
+    Ok(vless_tls::client_config(alpn, websocket)?)
+}
+
 async fn connect_vless_transport(
     outbound: &crate::config::VlessEncOutbound,
     dns: &DnsClient,
@@ -731,19 +1019,46 @@ async fn connect_vless_transport(
                 continue;
             }
         };
-        match outbound.network.as_str() {
-            "tcp" => return Ok(VlessTransport::Tcp(stream)),
-            "ws" => {
+        let host = outbound
+            .tls
+            .as_ref()
+            .map(|tls| tls.server_name.as_str())
+            .unwrap_or(outbound.address.as_str());
+        let transport = match (outbound.network.as_str(), outbound.tls.as_ref()) {
+            ("tcp", None) => Ok(VlessTransport::Tcp(stream)),
+            ("tcp", Some(tls)) => {
+                let config = vless_client_tls(tls, false)?;
+                let name = vless_tls::server_name(&tls.server_name)?;
+                vless_tls::TlsStream::client_handshake(stream, config, name)
+                    .await
+                    .map(VlessTransport::Tls)
+            }
+            ("ws", None) => {
                 let path = outbound
                     .ws_path
                     .as_deref()
                     .ok_or("VLESS WebSocket path is required")?;
-                match vless_ws::WsStream::client_connect(stream, path, &outbound.address).await {
-                    Ok(stream) => return Ok(VlessTransport::Ws(stream)),
-                    Err(error) => last = Some(error.into()),
-                }
+                vless_ws::WsStream::client_connect(stream, path, host)
+                    .await
+                    .map(VlessTransport::Ws)
+            }
+            ("ws", Some(tls)) => {
+                let path = outbound
+                    .ws_path
+                    .as_deref()
+                    .ok_or("VLESS WebSocket path is required")?;
+                let config = vless_client_tls(tls, true)?;
+                let name = vless_tls::server_name(&tls.server_name)?;
+                let stream = vless_tls::TlsStream::client_handshake(stream, config, name).await?;
+                vless_ws::WsStream::client_connect(stream, path, host)
+                    .await
+                    .map(VlessTransport::Wss)
             }
             _ => return Err("unsupported VLESS transport".into()),
+        };
+        match transport {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error.into()),
         }
     }
     Err(last.unwrap_or_else(|| "VLESS outbound connection failed".into()))
@@ -760,9 +1075,17 @@ async fn connect_vless_session(
             let session = instance.handshake(&mut stream).await?;
             Ok((VlessTransport::Tcp(stream), session))
         }
+        VlessTransport::Tls(mut stream) => {
+            let session = instance.handshake(&mut stream).await?;
+            Ok((VlessTransport::Tls(stream), session))
+        }
         VlessTransport::Ws(mut stream) => {
             let session = instance.handshake(&mut stream).await?;
             Ok((VlessTransport::Ws(stream), session))
+        }
+        VlessTransport::Wss(mut stream) => {
+            let session = instance.handshake(&mut stream).await?;
+            Ok((VlessTransport::Wss(stream), session))
         }
     }
 }
@@ -774,13 +1097,34 @@ async fn connect_vless(
 ) -> Result<(VlessTransport, Session), Box<dyn std::error::Error + Send + Sync>> {
     let uuid = vless_enc::parse_uuid(&outbound.uuid)?;
     let (mut stream, mut session) = connect_vless_session(outbound, dns).await?;
+    if outbound.mux {
+        let request = VlessRequest {
+            uuid,
+            command: vless_mux::COMMAND_MUX,
+            address: vless_mux::MUX_ADDRESS.to_owned(),
+            port: 0,
+        };
+        let opened = vless_mux::MuxFrame::open(1, &destination.host, destination.port, b"")?;
+        match &mut stream {
+            VlessTransport::Tcp(stream)
+            | VlessTransport::Tls(stream)
+            | VlessTransport::Ws(stream)
+            | VlessTransport::Wss(stream) => {
+                session
+                    .write_record(stream, &encode_mux_request(&request))
+                    .await?;
+                vless_enc::decode_response(&session.read_record(stream).await?)?;
+                session.write_record(stream, &opened.encode()?).await?;
+            }
+        }
+        return Ok((stream, session));
+    }
     let request = VlessRequest::tcp(uuid, &destination.host, destination.port).encode();
     match &mut stream {
-        VlessTransport::Tcp(stream) => {
-            session.write_record(stream, &request).await?;
-            vless_enc::decode_response(&session.read_record(stream).await?)?;
-        }
-        VlessTransport::Ws(stream) => {
+        VlessTransport::Tcp(stream)
+        | VlessTransport::Tls(stream)
+        | VlessTransport::Ws(stream)
+        | VlessTransport::Wss(stream) => {
             session.write_record(stream, &request).await?;
             vless_enc::decode_response(&session.read_record(stream).await?)?;
         }
@@ -969,13 +1313,10 @@ async fn relay_udp_xudp(
     let request = vless_enc::VlessRequest::udp(vless_enc::parse_uuid(&remote.uuid)?, host, port);
     let encoded_payload = vless_enc::encode_xudp_packet(payload)?;
     let response = match &mut stream {
-        VlessTransport::Tcp(stream) => {
-            session.write_record(stream, &request.encode()).await?;
-            session.write_record(stream, &encoded_payload).await?;
-            let response = session.read_record(stream).await?;
-            (response, session.read_record(stream).await?)
-        }
-        VlessTransport::Ws(stream) => {
+        VlessTransport::Tcp(stream)
+        | VlessTransport::Tls(stream)
+        | VlessTransport::Ws(stream)
+        | VlessTransport::Wss(stream) => {
             session.write_record(stream, &request.encode()).await?;
             session.write_record(stream, &encoded_payload).await?;
             let response = session.read_record(stream).await?;
