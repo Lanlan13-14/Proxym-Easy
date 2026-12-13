@@ -1,10 +1,15 @@
 #!/bin/sh
 # Nuvex Easy: unified terminal entry point.
 set -eu
-BIN="${NUVEX_BIN:-/usr/local/bin/nuvex}"
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BIN="${NUVEX_BIN:-$SELF_DIR/nuvex}"
 CONFIG="${NUVEX_CONFIG:-/etc/nuvex/config.yaml}"
 SCRIPT="${NUVEX_SCRIPT:-/etc/nuvex/deploy.sh}"
 export NUVEX_CONFIG="$CONFIG" NUVEX_SCRIPT="$SCRIPT"
+# Use the binary shipped beside this wrapper; fall back to the standard install path.
+if [ ! -x "$BIN" ] && [ -x /usr/local/bin/nuvex ]; then
+    BIN=/usr/local/bin/nuvex
+fi
 if [ "$#" -eq 0 ] || [ "${1:-}" = tui ]; then
     if [ -x "$BIN" ]; then
         exec "$BIN" tui --config "$CONFIG"

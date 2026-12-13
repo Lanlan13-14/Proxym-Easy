@@ -198,4 +198,4 @@ cargo run --locked --bin nuvex -- --config config.example.yaml --check
 
 集成测试 `tests/matrix.rs` 会启动本地 TCP/UDP 目标与上游节点，逐条验证六种转换。
 
-推送 `nuvex-v*` tag，且 `nuvex/**` 或对应工作流发生变化时，GitHub Actions 构建两个 Linux musl 静态二进制，并发布 `.tar.gz`、`.sha256`、配置样例、部署脚本和 README。
+`nuvex-release.yml` 可通过 GitHub **Run workflow** 手动运行：`version` 填写 SemVer（例如 `1.0.1-rc.1` 或 `1.0.1`），`prerelease` 控制是否标为预发布，`target_sha` 可选指定待发布提交。工作流要求版本与 `Cargo.toml` 完全一致，两个架构均完成测试、Clippy、静态构建和打包后才上传 Release 资产。也可推送 `nuvex-v*` tag 触发同一构建和发布；含预发布后缀的 tag 自动标为预发布。

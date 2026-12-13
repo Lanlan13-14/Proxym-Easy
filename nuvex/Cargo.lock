@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "nuvex"
-version = "1.0.0"
+version = "1.0.1-rc.1"
 dependencies = [
  "aes",
  "aes-gcm",
