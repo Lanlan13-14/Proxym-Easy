@@ -1,6 +1,6 @@
 # Nuvex
 
-Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。可选 DNS 服务端提供 UDP/TCP 监听并按 QTYPE 选择 DoH 上游；它仅在显式配置 `dns.server` 后启动。Shadowsocks 2017/2022、Hysteria2 和 VLESS ENC over WebSocket 已按各自官方报文接线，但还没有官方实现对端的互操作证据，未通过 CI 前不视为正式支持。Mihomo MRS 和 sing-box SRS 会保留逻辑表达式并拒绝不支持的谓词；规则 URL 会校验后发布缓存，刷新失败保留上一份。同样未经过远端 CI，不能当成已验收。
+Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。可选 DNS 服务端提供 UDP/TCP 监听并按 QTYPE 选择 DoH 上游；它仅在显式配置 `dns.server` 后启动。Shadowsocks 2017/2022、Hysteria2 和 VLESS ENC over WebSocket 已按各自官方报文接线，仓库 CI 已通过，但还没有与官方实现对端互操作的证据。SS2022 的 EIH 身份头尚未实现。Mihomo MRS 和 sing-box SRS 会保留逻辑表达式并拒绝不支持的谓词；规则 URL 会校验后发布缓存，刷新失败保留上一份。规则集与 DNS 服务端同样只有本仓库测试，没有外部对端验证。
 
 安装后，在终端输入 **`nuvex-easy`**，即可进入统一管理界面。界面支持 **English、简体中文、繁体中文**，可完成安装、配置预览、ENC 入站生成与 URI 输出、配置编辑和校验、服务启动/停止/重启、状态、日志、升级与卸载。
 
