@@ -2125,7 +2125,10 @@ mod tests {
             server.close();
         });
         let bad_password = connect_client(address, "hy2.test", "nope", Some(root.clone())).await;
-        assert!(matches!(bad_password, Err(Hy2Error::Auth)));
+        assert!(
+            matches!(bad_password, Err(Hy2Error::Auth)),
+            "wrong password must fail authentication, got {bad_password:?}"
+        );
         let bad_name = connect_client(address, "other.test", "s3cret", Some(root)).await;
         assert!(matches!(bad_name, Err(Hy2Error::Tls(_))));
         let _ = shutdown_tx.send(());
