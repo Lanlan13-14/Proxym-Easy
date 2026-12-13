@@ -1483,8 +1483,13 @@ async fn http3_authenticate_client(
     let (driver, mut sender) = timeout("http3 client setup", h3::client::new(quic))
         .await?
         .map_err(h3_err)?;
+    // Dropping the last `SendRequest` makes h3 close the connection with
+    // H3_NO_ERROR. Keep a clone inside the driver task so the connection stays
+    // open for TCP and UDP streams opened after authentication.
+    let keep_alive = sender.clone();
     let driver = tokio::spawn(async move {
         let mut driver = driver;
+        let _keep_alive = keep_alive;
         // `wait_idle` resolves with the connection error once the peer closes.
         let _ = driver.wait_idle().await;
     });
@@ -1681,15 +1686,15 @@ async fn drive_server(
                         http.inner.conn.stop_accepting_bidi();
                     }
                     Err(Hy2Error::Auth) => {
-                        // Close through h3 so the code lands in the HTTP/3
-                        // error space. `quinn::Connection::close` takes a raw
-                        // VarInt, and a bare 0x101 is a QUIC transport close
-                        // that the client reports as H3_GENERAL_PROTOCOL_ERROR.
-                        h3::quic::OpenStreams::<Bytes>::close(
-                            &mut http.inner.conn,
-                            h3::error::Code::H3_GENERAL_PROTOCOL_ERROR,
-                            b"auth",
-                        );
+                        // The 404 is already finished on its stream. Closing the
+                        // QUIC connection now would discard it, so wait for the
+                        // client to read the 404 and close. Bounded so a silent
+                        // client cannot hold this task open.
+                        let _ = timeout(
+                            "client close after auth rejection",
+                            inner.connection.closed(),
+                        )
+                        .await;
                         return Err(Hy2Error::Auth);
                     }
                     Err(error) => return Err(error),
@@ -2094,6 +2099,9 @@ mod tests {
                     mut stream,
                 } => {
                     assert_eq!((host.as_str(), port), ("example.com", 443));
+                    // The client waits for this response inside `open_tcp`
+                    // before it writes any payload, so respond first.
+                    stream.respond(true, "Connected").await.unwrap();
                     let mut buf = [0u8; 4];
                     stream.read(&mut buf).await.unwrap();
                     assert_eq!(&buf, b"ping");
