@@ -28,7 +28,7 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
-      NUVEX_RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || replace(github.ref_name, 'nuvex-v', '') }}
+      NUVEX_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && format('nuvex-v{0}', github.event.inputs.version) || github.ref_name }}
       NUVEX_PRERELEASE: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.prerelease) || (github.event_name == 'push' && contains(github.ref_name, '-')) }}
     strategy:
       fail-fast: false
@@ -51,7 +51,10 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, re, sys, tomllib
-          version = os.environ["NUVEX_RELEASE_VERSION"]
+          tag = os.environ["NUVEX_RELEASE_TAG"]
+          if not tag.startswith("nuvex-v"):
+              sys.exit(f"invalid Nuvex release tag: {tag!r}")
+          version = tag[len("nuvex-v"):]
           semver = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
           if not re.fullmatch(semver, version):
               sys.exit(f"invalid SemVer release version: {version!r}")
@@ -86,14 +89,14 @@ jobs:
           mkdir -p "$stage"
           cp "$bin" nuvex/config.example.yaml nuvex/deploy.sh nuvex/nuvex-easy nuvex/README.md "$stage/"
           chmod 755 "$stage/nuvex" "$stage/deploy.sh" "$stage/nuvex-easy"
-          printf '%s\n' "v${NUVEX_RELEASE_VERSION}" > "$stage/VERSION"
+          printf '%s\n' "${NUVEX_RELEASE_TAG}" > "$stage/VERSION"
           tar -C "$stage" -czf "$stage.tar.gz" .
           sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
       - uses: softprops/action-gh-release@v2
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:
-          tag_name: nuvex-v${{ env.NUVEX_RELEASE_VERSION }}
-          name: Nuvex v${{ env.NUVEX_RELEASE_VERSION }}
+          tag_name: ${{ env.NUVEX_RELEASE_TAG }}
+          name: ${{ env.NUVEX_RELEASE_TAG }}
           prerelease: ${{ env.NUVEX_PRERELEASE }}
           target_commitish: ${{ github.event.inputs.target_sha || github.sha }}
           generate_release_notes: true
