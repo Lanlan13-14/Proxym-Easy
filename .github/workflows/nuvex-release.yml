@@ -102,14 +102,33 @@ jobs:
           printf '%s\n' "${NUVEX_RELEASE_TAG}" > "$stage/VERSION"
           tar -C "$stage" -czf "$stage.tar.gz" .
           sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
-      - uses: softprops/action-gh-release@v2
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        with:
-          tag_name: ${{ env.NUVEX_RELEASE_TAG }}
-          name: ${{ env.NUVEX_RELEASE_TAG }}
-          prerelease: ${{ env.NUVEX_PRERELEASE }}
-          target_commitish: ${{ github.event.inputs.target_sha || github.sha }}
-          generate_release_notes: true
-          files: |
-            nuvex-*.tar.gz
-            nuvex-*.tar.gz.sha256
+      - name: Create or update prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_COMMIT: ${{ github.event.inputs.target_sha || github.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          target=$(git rev-parse HEAD)
+          if [ -n "$TARGET_COMMIT" ]; then
+            requested_target=$(git rev-parse "$TARGET_COMMIT")
+            test "$requested_target" = "$target" || { echo "release target does not match checked-out commit" >&2; exit 1; }
+          fi
+          if ! gh api "repos/$REPOSITORY/git/ref/tags/$NUVEX_RELEASE_TAG" >/dev/null 2>&1; then
+            gh api "repos/$REPOSITORY/git/refs" \
+              -f ref="refs/tags/$NUVEX_RELEASE_TAG" -f sha="$target" >/dev/null
+          fi
+          pre_flags=
+          if [ "$NUVEX_PRERELEASE" = true ]; then pre_flags=--prerelease; fi
+          if gh release view "$NUVEX_RELEASE_TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$NUVEX_RELEASE_TAG" --repo "$REPOSITORY" \
+              --title "$NUVEX_RELEASE_TAG" --notes-file - ${pre_flags:-} <<'EOF'
+          Nuvex release built and tested by GitHub Actions.
+          EOF
+          else
+            gh release create "$NUVEX_RELEASE_TAG" --repo "$REPOSITORY" \
+              --target "$target" --title "$NUVEX_RELEASE_TAG" --notes-file - ${pre_flags:-} <<'EOF'
+          Nuvex release built and tested by GitHub Actions.
+          EOF
+          fi
+          gh release upload "$NUVEX_RELEASE_TAG" --repo "$REPOSITORY" --clobber \
+            nuvex-*.tar.gz nuvex-*.tar.gz.sha256
