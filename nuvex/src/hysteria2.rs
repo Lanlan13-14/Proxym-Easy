@@ -2125,7 +2125,7 @@ mod tests {
         let bad_password = connect_client(address, "hy2.test", "nope", Some(root.clone())).await;
         match bad_password {
             Err(Hy2Error::Auth) => {}
-            Err(error) => panic!("wrong password must fail authentication, got {error}"),
+            Err(error) => panic!("wrong password must fail authentication, got {error:?}"),
             Ok(_) => panic!("wrong password must fail authentication, but it succeeded"),
         }
         let bad_name = connect_client(address, "other.test", "s3cret", Some(root)).await;
