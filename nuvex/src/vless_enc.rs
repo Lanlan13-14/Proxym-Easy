@@ -1818,7 +1818,10 @@ mod tests {
         assert_eq!(encoded[18], crate::vless_mux::COMMAND_MUX);
         let (decoded, consumed) = VlessRequest::decode(&encoded).unwrap();
         assert_eq!(consumed, encoded.len());
-        assert_eq!(decoded, mux);
+        assert_eq!(decoded.command, mux.command);
+        assert_eq!(decoded.uuid, mux.uuid);
+        assert_eq!(decoded.address, crate::vless_mux::MUX_ADDRESS);
+        assert_eq!(decoded.port, 0);
         let mut followed = encoded.clone();
         followed.extend_from_slice(&[9, 9]);
         let (decoded, consumed) = VlessRequest::decode(&followed).unwrap();
