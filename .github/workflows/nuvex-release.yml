@@ -39,7 +39,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.target_sha || github.ref }}
+          fetch-depth: 0
+      - name: Checkout requested release commit
+        if: github.event.inputs.target_sha != ''
+        env:
+          TARGET_SHA: ${{ github.event.inputs.target_sha }}
+        run: |
+          case "$TARGET_SHA" in
+            *[!0-9a-fA-F]*) echo "target_sha must be a hexadecimal Git SHA" >&2; exit 1 ;;
+          esac
+          test ${#TARGET_SHA} -ge 7 -a ${#TARGET_SHA} -le 40 || { echo "target_sha must be 7-40 hex characters" >&2; exit 1; }
+          git checkout --detach "$TARGET_SHA"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
