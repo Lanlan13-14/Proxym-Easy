@@ -1376,9 +1376,14 @@ impl Hy2Server {
 
     pub async fn accept(&self) -> Hy2Result<Hy2Connection> {
         let incoming = self.endpoint.accept().await.ok_or(Hy2Error::Closed)?;
-        let connection = timeout("server quic handshake", incoming)
-            .await?
-            .map_err(tls_failure)?;
+        // quinn 0.11 `Incoming` is not a future: `accept()` is synchronous and
+        // returns the `Connecting` future that performs the TLS handshake.
+        let connection = timeout(
+            "server quic handshake",
+            incoming.accept().map_err(tls_failure)?,
+        )
+        .await?
+        .map_err(tls_failure)?;
         let (accept_tx, accept_rx) = mpsc::channel(MAX_CONCURRENT_STREAMS as usize);
         let (udp_out, udp_in) = mpsc::channel(256);
         let inner = Arc::new(ServerInner {
