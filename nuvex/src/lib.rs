@@ -385,7 +385,7 @@ async fn next_mux_frame(
 async fn relay_vless_xudp<S>(
     client: S,
     session: Session,
-    _request: VlessRequest,
+    request: VlessRequest,
     initial: Vec<u8>,
     dns: Arc<DnsClient>,
     outbound: Outbound,
@@ -393,9 +393,7 @@ async fn relay_vless_xudp<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // XUDP carries one full metadata block per datagram, so every packet has
-    // its own target. The stream is read by one dedicated task; this loop only
-    // routes datagrams and writes replies.
+    let default_target = (request.address.clone(), request.port);
     let (mut input, mut output) = tokio::io::split(client);
     let (mut reader, mut writer) = session.into_split();
     let (record_tx, mut records) = tokio::sync::mpsc::channel::<Vec<u8>>(udp_runtime::QUEUE);
@@ -442,11 +440,9 @@ where
                 },
                 reply = udp_runtime::next_event(&mut replies, &mut sweep) => {
                     if let Some(reply) = reply {
-                        let packet = vless_enc::encode_xudp_packet_to(
-                            &reply.host,
-                            reply.port,
-                            &reply.payload,
-                        )?;
+                        let host = if reply.host.is_empty() { &default_target.0 } else { &reply.host };
+                        let port = if reply.port == 0 { default_target.1 } else { reply.port };
+                        let packet = vless_enc::encode_xudp_packet_to(host, port, &reply.payload)?;
                         writer.write_record(&mut output, &packet).await?;
                     } else {
                         pairs.sweep();
