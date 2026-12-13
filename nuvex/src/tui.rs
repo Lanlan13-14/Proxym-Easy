@@ -106,9 +106,9 @@ fn actions() -> Vec<Action> {
         },
         Action {
             title: (
-                "Show configuration / bindings",
-                "查看配置与协议绑定",
-                "檢視設定與協議綁定",
+                "Show VLESS share URIs (plain terminal text)",
+                "显示 VLESS 分享 URI（纯文本）",
+                "顯示 VLESS 分享 URI（純文字）",
             ),
             kind: ActionKind::Uri,
         },
@@ -319,11 +319,33 @@ fn event_loop(
                         app.details = overview(&app.config);
                         *terminal = setup_terminal()?;
                     }
+                    ActionKind::Uri => {
+                        // URI is sensitive and must be directly selectable without TUI decorations.
+                        restore_terminal(terminal)?;
+                        let result = std::env::current_exe()
+                            .map_err(io::Error::other)
+                            .and_then(|binary| {
+                                Command::new(binary)
+                                    .arg("--config")
+                                    .arg(&app.config)
+                                    .arg("uri")
+                                    .status()
+                            });
+                        match result {
+                            Ok(status) if status.success() => {}
+                            Ok(status) => eprintln!("URI command exited with {status}"),
+                            Err(error) => eprintln!("failed to display share URIs: {error}"),
+                        }
+                        eprintln!("\nPress Enter to return to Nuvex TUI...");
+                        let mut line = String::new();
+                        let _ = std::io::stdin().read_line(&mut line);
+                        app.details = overview(&app.config);
+                        *terminal = setup_terminal()?;
+                    }
                     ActionKind::Update | ActionKind::Uninstall => app.confirm = Some(action),
                     _ => app.run_command(match action {
                         ActionKind::Install => "install",
                         ActionKind::Build => "build-install",
-                        ActionKind::Uri => "uri",
                         ActionKind::Check => "check",
                         ActionKind::Start => "start",
                         ActionKind::Stop => "stop",
@@ -333,6 +355,7 @@ fn event_loop(
                         ActionKind::Uninstall => "uninstall",
                         ActionKind::Enc
                         | ActionKind::Edit
+                        | ActionKind::Uri
                         | ActionKind::Logs
                         | ActionKind::Language
                         | ActionKind::Quit => unreachable!(),

@@ -4,10 +4,8 @@
 log:
   level: info                 # error、warn、info、debug、trace
 
-runtime:
-  worker_threads: 0           # 0 表示 Tokio 按 CPU 数选择；不修改系统 TCP 参数
-
 dns:
+  # 仅供 Nuvex 本地解析目的地址（direct）和上游服务器地址；不是 DNS 入站服务。
   doh: https://dns.google/dns-query
   bootstrap: ["8.8.8.8", "1.1.1.1"]   # 解析 DoH 域名所用的引导地址
   timeout_ms: 3000

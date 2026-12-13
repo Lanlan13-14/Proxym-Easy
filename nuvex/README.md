@@ -2,14 +2,14 @@
 
 Nuvex 是基于 Rust 和 Tokio 的 SOCKS5 / Xray VLESS Encryption 转换器。一个进程、一个 YAML 文件即可同时运行多个入站和出站；每个入站绑定一个默认出站，支持 TCP 与 UDP。
 
-安装后，在终端输入 **`nuvex-easy`**，即可进入统一管理界面。界面支持 **English、简体中文、繁体中文**，可完成安装、协议绑定查看、ENC 入站生成与 URI 输出、配置编辑和校验、服务启动/停止/重启、状态、日志、升级与卸载。
+安装后，在终端输入 **`nuvex-easy`**，即可进入统一管理界面。界面支持 **English、简体中文、繁体中文**，可完成安装、配置预览、ENC 入站生成与 URI 输出、配置编辑和校验、服务启动/停止/重启、状态、日志、升级与卸载。
 
 | 入站 \ 出站 | `direct` | `socks` | `vless-enc` |
 |---|---:|---:|---:|
 | SOCKS5 | ✅ | ✅ | ✅ |
 | VLESS ENC | ✅ | ✅ | ✅ |
 
-这六条路径都经过本机真实 TCP 与 UDP 回环测试。SOCKS5 支持无认证、用户名/密码认证、`CONNECT`、`UDP ASSOCIATE`；VLESS ENC 支持 Xray 的 ML-KEM-768 + X25519 握手、记录层加密与 XUDP。
+`tests/matrix.rs` 对六种入站/出站组合分别进行 TCP 与 UDP 回环集成测试。SOCKS5 支持无认证、用户名/密码认证、`CONNECT`、`UDP ASSOCIATE`；VLESS ENC 支持 Xray 的 ML-KEM-768 + X25519 握手、记录层加密与 XUDP。**目标并非域名解析服务：SOCKS/VLESS 代理出站会透传目标域名；当前没有 DNS 入站、QTYPE 分流或远程规则集。**
 
 ## 一键部署
 
@@ -41,15 +41,12 @@ nuvex-easy
 - 安装、生成 ENC、编辑配置、启动、停止、重启、查看状态、实时日志、更新、卸载均在同一菜单内。
 - 更新和卸载会显示确认提示；`y` 或 Enter 确认，`Esc` 或 `n` 取消。
 
-从源码构建时才需要仓库：
+从源码构建时才需要仓库。常用入口：
 
 ```sh
-nuvex-easy                # 三语统一管理界面（全部功能）
-nuvex-easy start          # 等同于 deploy.sh start，启动并启用服务
-nuvex-easy status
-nuvex-easy check
-nuvex-easy logs
-nuvex-easy generate ...   # 不使用界面时也可直接生成 ENC 入站
+nuvex-easy                         # 打开三语管理界面
+nuvex uri --config config.yaml     # 纯文本输出分享 URI
+nuvex --config config.yaml --check # 校验配置
 ```
 
 从源码安装：
@@ -73,8 +70,9 @@ nuvex-easy
 
 - `↑/↓` 或 `j/k` 选择，`Enter` 执行，`l` 在英语、简体中文、繁体中文之间切换。
 - 安装 Release 或本地构建后，可在同一界面管理服务。
-- “生成 ENC 入站与 URI”逐项输入监听地址、端口、标签、外观、认证算法、RTT、票据、双向 padding、出站、分享地址和备注；完成后写入 YAML 并显示 URI。
+- “生成 ENC 入站与 URI”逐项设置 VLESS ENC 入站并写入 YAML。生成操作会显示密钥材料；分享 URI 菜单则单独恢复普通终端，只输出可复制的 URI，不混入 TUI 边框。
 - 配置编辑和实时日志会暂时退出界面，返回普通终端；退出编辑器或按 `Ctrl-C` 停止日志后自动回到界面。
+- URI 菜单调用当前安装的 Nuvex 程序，使用 TUI 当前配置路径；安装包中的 `nuvex-easy uri` 也直接调用 Nuvex，而不依赖部署脚本支持 `uri` 子命令。没有可生成的 URI 时不输出 URI 行。
 - 服务安装/更新/卸载需要 root；查看配置与协议绑定不需要 root。
 - “更新”下载最新 Release、校验 SHA-256、同目录原子替换二进制并重启服务。
 - “卸载”停止并禁用服务，删除 `/usr/local/bin/nuvex`、`/usr/local/bin/nuvex-easy` 和 systemd 服务，保留 `/etc/nuvex/config.yaml`。
@@ -92,7 +90,11 @@ sudo /etc/nuvex/deploy.sh generate \
 
 不带参数运行 `deploy.sh` 进入交互菜单。`--appearance` 可选 `native`、`xorpub`、`random`；`--auth` 可选 `mlkem768`、`x25519`；`--rtt` 可选 `0rtt`、`1rtt`；`--server-padding` 和 `--client-padding` 可指定两侧 padding。
 
-输出包含 UUID、服务端 `decryption`、客户端 `encryption` 和 `vless://` URI。配置默认只新增入站，默认出站由 `--outbound` 指定；实际使用时请把 `direct` 或上游地址改成自己的配置。
+```sh
+nuvex uri --config config.yaml
+```
+
+命令每行输出一个带客户端公钥的 VLESS ENC 入站 URI；没有可用 `encryption` 的入站会被跳过。未提供 `--host` 时使用配置中的 `share_host`，否则输出占位地址 `server-address`；指定 `--host ADDRESS` 可统一覆盖。该输出不包含服务端私钥。
 
 管理命令：
 
@@ -109,8 +111,7 @@ sudo /etc/nuvex/deploy.sh uninstall    # 删除二进制和服务，保留配置
 ```yaml
 log:
   level: info
-runtime:
-  worker_threads: null
+# 可选 DNS resolver 仅用于 Nuvex 本地主动解析；不是 DNS 入站/监听服务。
 dns:
   doh: https://dns.google/dns-query
   bootstrap: ["8.8.8.8", "1.1.1.1"]
@@ -146,12 +147,12 @@ routing:
 | 参数 | 含义 |
 |---|---|
 | `log.level` | 日志级别：`error`、`warn`、`info`、`debug`、`trace` |
-| `runtime.worker_threads` | Tokio 工作线程数；`null` 或省略时由运行时决定，不修改系统 TCP 参数 |
-| `dns.doh` | DoH HTTPS URL |
-| `dns.bootstrap` | 解析 DoH 域名的引导 IP 地址 |
-| `dns.timeout_ms` | DNS 单次查询超时，单位毫秒 |
-| `dns.retries` | DNS 查询尝试次数 |
-| `dns.cache_ttl_seconds` | 本进程 DNS 缓存有效期，单位秒 |
+| `runtime.worker_threads` | 当前只反序列化，未接入 Tokio runtime 创建；修改它不会改变工作线程数。实际 runtime 由 `#[tokio::main]` 默认按 Tokio 配置创建 |
+| `dns.doh` | DoH HTTPS URL；仅供 Nuvex 主动解析目的地址（direct）及上游代理服务器地址，不是本地 DNS listener。SOCKS/VLESS 代理出站会透传目标域名 |
+| `dns.bootstrap` | 解析 DoH 域名所用的 IP 地址；没有有效条目时使用内置默认引导地址 |
+| `dns.timeout_ms` | DoH 查询超时，最低按 100 毫秒处理 |
+| `dns.retries` | DoH resolver 尝试次数，最低按 1 次处理 |
+| `dns.cache_ttl_seconds` | Nuvex 解析 IP 缓存的固定有效期，秒；仅影响 `direct` 目标及上游代理服务器域名解析，不处理 DNS 查询数据报 |
 | `inbounds[].protocol` | `socks` 或 `vless-enc` |
 | `inbounds[].tag` | 入站唯一标签，路由规则可引用 |
 | `inbounds[].listen` | 监听 IP |
@@ -173,7 +174,7 @@ routing:
 | `outbounds[].uuid` / `encryption` | 上游 VLESS ENC UUID 和客户端公钥串 |
 | `routing.rules[].inbound` | 匹配的入站标签列表 |
 | `routing.rules[].domain` | 目标域名或其父域名后缀 |
-| `routing.rules[].ip` | 目标 IP，须与已解析的地址完全相同 |
+| `routing.rules[].ip` | 目标 IP 字面量精确匹配；目标若是域名，不会为此规则先解析域名 |
 | `routing.rules[].port` | 目标端口列表 |
 | `routing.rules[].outbound` | 匹配后使用的出站标签 |
 
@@ -181,8 +182,8 @@ routing:
 
 ## TCP / UDP 与协议范围
 
-- TCP 双向转发采用异步非阻塞 I/O，不覆盖系统拥塞控制、缓冲区或其他 socket 调优。
-- SOCKS5 UDP 的地址、来源映射与回程包按目标维护。
+- 当前出站 UDP 路径尚未做会话复用，也没有正式基准；现有集成测试是正确性检查，不代表吞吐结论。
+- SOCKS5 UDP 转发为目标数据报维护地址映射；Direct UDP 按目标创建转发资源。
 - VLESS ENC UDP 使用 `command = 2` 和 Xray 相同的 XUDP `LengthPacket`：每个 payload 前有 2 字节大端长度，仍承载于 VLESS TCP 连接。
 - VLESS ENC 握手实现 `native`、`xorpub`、`random`、1-RTT 与 0-RTT 票据；记录层使用 BLAKE3 派生密钥和 AES-256-GCM / ChaCha20-Poly1305。
 - 握手失败不降级明文。当前仅支持 `network: tcp`，未实现 `ws`、TLS、Vision flow、Mux 和标准 VLESS `none`。

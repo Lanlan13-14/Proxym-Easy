@@ -21,7 +21,7 @@ struct Args {
 
 #[derive(Parser, Debug)]
 enum Command {
-    /// Print the VLESS share URI for the first configured ENC inbound.
+    /// Print share URIs for all configured VLESS ENC inbounds with client keys.
     Uri {
         #[arg(long, default_value = "server-address")]
         host: String,

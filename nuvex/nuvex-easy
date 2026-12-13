@@ -11,4 +11,8 @@ if [ "$#" -eq 0 ] || [ "${1:-}" = tui ]; then
     fi
     exec "$SCRIPT" tui
 fi
+if [ "${1:-}" = uri ] && [ -x "$BIN" ]; then
+    shift
+    exec "$BIN" uri --config "$CONFIG" "$@"
+fi
 exec "$SCRIPT" "$@"
