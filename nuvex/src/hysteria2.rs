@@ -78,6 +78,10 @@ pub const MAX_UDP_FRAGMENTS: usize = 255;
 pub const MAX_CONCURRENT_STREAMS: u32 = 256;
 pub const MAX_UDP_SESSIONS: usize = 256;
 
+/// Bound for one handshake or accept step. A stuck HTTP/3 driver must fail the
+/// test instead of waiting for the CI job to be cancelled.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Half-open padding ranges from `padding.go`: `[min, max)`.
 pub const AUTH_PADDING_MIN: usize = 256;
 pub const AUTH_PADDING_MAX: usize = 2048;
@@ -107,6 +111,8 @@ pub enum Hy2Error {
     Closed,
     UdpDisabled,
     Limit(String),
+    /// A handshake or accept wait exceeded its bound and named the step.
+    Timeout(String),
 }
 
 impl std::fmt::Display for Hy2Error {
@@ -119,6 +125,7 @@ impl std::fmt::Display for Hy2Error {
             Hy2Error::Closed => write!(f, "hysteria2 connection closed"),
             Hy2Error::UdpDisabled => write!(f, "hysteria2 udp relay is disabled"),
             Hy2Error::Limit(message) => write!(f, "hysteria2 limit: {message}"),
+            Hy2Error::Timeout(step) => write!(f, "hysteria2 timed out during {step}"),
         }
     }
 }
@@ -1121,6 +1128,9 @@ struct ClientInner {
     outbound: mpsc::Sender<UdpDatagram>,
     sessions: Mutex<HashMap<u32, mpsc::Sender<UdpDatagram>>>,
     defraggers: Mutex<HashMap<u32, Defragger>>,
+    /// Ends the HTTP/3 driver. Dropping `SendRequest` alone is not enough: h3
+    /// 0.0.8 only reads the peer control stream inside `Connection::poll_close`.
+    http_driver: tokio::task::JoinHandle<()>,
 }
 
 pub struct Hy2Client {
@@ -1183,6 +1193,7 @@ impl Hy2Client {
     }
 
     pub fn close(&self) {
+        self.inner.http_driver.abort();
         self.inner
             .connection
             .close(VarInt::from_u32(CLOSE_OK as u32), b"");
@@ -1365,7 +1376,9 @@ impl Hy2Server {
 
     pub async fn accept(&self) -> Hy2Result<Hy2Connection> {
         let incoming = self.endpoint.accept().await.ok_or(Hy2Error::Closed)?;
-        let connection = incoming.await.map_err(tls_failure)?;
+        let connection = timeout("server quic handshake", incoming)
+            .await?
+            .map_err(tls_failure)?;
         let (accept_tx, accept_rx) = mpsc::channel(MAX_CONCURRENT_STREAMS as usize);
         let (udp_out, udp_in) = mpsc::channel(256);
         let inner = Arc::new(ServerInner {
@@ -1406,12 +1419,11 @@ pub async fn connect_client(
         .ok_or_else(|| Hy2Error::Io("server address did not resolve".into()))?;
     let mut endpoint = Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(io_err)?;
     endpoint.set_default_client_config(quic_client(client_tls(server_name, insecure_roots)?)?);
-    let connection = endpoint
-        .connect(remote, server_name)
-        .map_err(io_err)?
-        .await
+    let connecting = endpoint.connect(remote, server_name).map_err(io_err)?;
+    let connection = timeout("quic handshake", connecting)
+        .await?
         .map_err(tls_failure)?;
-    let response = http3_authenticate_client(&connection, password).await?;
+    let (response, http_driver) = http3_authenticate_client(&connection, password).await?;
     let (outbound, outbound_rx) = mpsc::channel(256);
     let inner = Arc::new(ClientInner {
         connection: connection.clone(),
@@ -1420,6 +1432,7 @@ pub async fn connect_client(
         outbound,
         sessions: Mutex::new(HashMap::new()),
         defraggers: Mutex::new(HashMap::new()),
+        http_driver,
     });
     let driver = Arc::clone(&inner);
     tokio::spawn(async move {
@@ -1449,21 +1462,74 @@ pub async fn bind_server(
 async fn http3_authenticate_client(
     connection: &Connection,
     password: &str,
-) -> Hy2Result<AuthResponse> {
+) -> Hy2Result<(AuthResponse, tokio::task::JoinHandle<()>)> {
     let quic = h3_quinn::Connection::new(connection.clone());
-    let (_, mut sender) = h3::client::new(quic).await.map_err(h3_err)?;
+    // h3 0.0.8 (`client/builder.rs`) returns the driver as `Connection` and the
+    // request handle separately. `Connection::poll_close` is what accepts the
+    // peer's unidirectional control stream and stores SETTINGS
+    // (`connection.rs` `poll_control`). Dropping that half leaves the server
+    // blocked in `Connection::accept` (`server/connection.rs`
+    // `poll_accept_request_stream_internal` polls the control stream first),
+    // so `recv_response` never sees status 233 or the 404.
+    let (driver, mut sender) = timeout("http3 client setup", h3::client::new(quic))
+        .await?
+        .map_err(h3_err)?;
+    let driver = tokio::spawn(async move {
+        let mut driver = driver;
+        // `wait_idle` resolves with the connection error once the peer closes.
+        let _ = driver.wait_idle().await;
+    });
     let padding = bytes_as_latin1(&random_padding(AUTH_PADDING_MIN, AUTH_PADDING_MAX));
     let request = auth_http_request(password, &padding)?;
-    let mut stream = sender.send_request(request).await.map_err(h3_err)?;
-    stream.finish().await.map_err(h3_err)?;
-    let response = stream.recv_response().await.map_err(h3_err)?;
+    let mut stream = timeout("http3 send auth", sender.send_request(request))
+        .await?
+        .map_err(h3_err)?;
+    timeout("http3 finish auth", stream.finish())
+        .await?
+        .map_err(h3_err)?;
+    let response = match timeout("http3 recv auth", stream.recv_response()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            driver.abort();
+            return Err(h3_err(error));
+        }
+        Err(error) => {
+            driver.abort();
+            return Err(error);
+        }
+    };
     // Drain any response body so the server can finish the stream. Auth itself
     // carries no body; a masquerade page may.
-    while stream.recv_data().await.map_err(h3_err)?.is_some() {}
+    loop {
+        match timeout("http3 recv auth body", stream.recv_data()).await {
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                driver.abort();
+                return Err(h3_err(error));
+            }
+            Err(error) => {
+                driver.abort();
+                return Err(error);
+            }
+        }
+    }
     let fields = header_fields(response.headers());
-    auth_response_from_fields(&fields).inspect_err(|_| {
-        connection.close(VarInt::from_u32(CLOSE_PROTOCOL_ERROR as u32), b"auth");
-    })
+    match auth_response_from_fields(&fields) {
+        Ok(response) => Ok((response, driver)),
+        Err(error) => {
+            connection.close(VarInt::from_u32(CLOSE_PROTOCOL_ERROR as u32), b"auth");
+            driver.abort();
+            Err(error)
+        }
+    }
+}
+
+async fn timeout<T>(step: &'static str, fut: impl std::future::Future<Output = T>) -> Hy2Result<T> {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, fut).await {
+        Ok(value) => Ok(value),
+        Err(_) => Err(Hy2Error::Timeout(step.into())),
+    }
 }
 
 fn auth_http_request(password: &str, padding: &str) -> Hy2Result<Request<()>> {
@@ -1545,10 +1611,12 @@ async fn drive_server(
     mut udp_out: mpsc::Receiver<UdpDatagram>,
 ) -> Hy2Result<()> {
     let quic = h3_quinn::Connection::new(inner.connection.clone());
-    let mut http = h3::server::builder()
-        .build::<_, Bytes>(quic)
-        .await
-        .map_err(h3_err)?;
+    let mut http = timeout(
+        "http3 server setup",
+        h3::server::builder().build::<_, Bytes>(quic),
+    )
+    .await?
+    .map_err(h3_err)?;
     let mut packet_ids = HashMap::<u32, u16>::new();
     let mut authenticated = false;
     loop {
@@ -1559,7 +1627,10 @@ async fn drive_server(
                     Ok(None) => return Err(Hy2Error::Closed),
                     Err(error) => return Err(h3_err(error)),
                 };
-                let (request, mut stream) = resolver.resolve_request().await.map_err(h3_err)?;
+                let (request, mut stream) =
+                    timeout("http3 resolve auth", resolver.resolve_request())
+                        .await?
+                        .map_err(h3_err)?;
                 match answer_auth(&inner.password, &request, &mut stream).await {
                     Ok(()) => {
                         authenticated = true;
@@ -1612,7 +1683,11 @@ async fn answer_auth<T>(
 where
     T: h3::quic::BidiStream<Bytes> + Send,
 {
-    while stream.recv_data().await.map_err(h3_err)?.is_some() {}
+    while timeout("http3 auth request body", stream.recv_data())
+        .await?
+        .map_err(h3_err)?
+        .is_some()
+    {}
     let fields = header_fields(request.headers());
     let parsed = auth_request_from_fields(&fields);
     let accepted = parsed
@@ -1625,8 +1700,8 @@ where
             .status(StatusCode::NOT_FOUND)
             .body(())
             .map_err(|error| Hy2Error::Protocol(error.to_string()))?;
-        let _ = stream.send_response(response).await;
-        let _ = stream.finish().await;
+        let _ = timeout("http3 auth rejection", stream.send_response(response)).await;
+        let _ = timeout("http3 auth rejection finish", stream.finish()).await;
         return Err(Hy2Error::Auth);
     }
     let padding = bytes_as_latin1(&random_padding(AUTH_PADDING_MIN, AUTH_PADDING_MAX));
@@ -1639,8 +1714,12 @@ where
         .body(())
         .map_err(|error| Hy2Error::Protocol(error.to_string()))?;
     *response.headers_mut() = headers;
-    stream.send_response(response).await.map_err(h3_err)?;
-    stream.finish().await.map_err(h3_err)?;
+    timeout("http3 auth response", stream.send_response(response))
+        .await?
+        .map_err(h3_err)?;
+    timeout("http3 auth response finish", stream.finish())
+        .await?
+        .map_err(h3_err)?;
     Ok(())
 }
 
@@ -2002,7 +2081,8 @@ mod tests {
         let reply = udp.recv().await.unwrap();
         assert_eq!(reply.data, b"answer");
         client.close();
-        let _held = server_task.await.unwrap();
+        let held = server_task.await.unwrap();
+        held.close();
     }
 
     #[tokio::test]
@@ -2020,16 +2100,27 @@ mod tests {
         .await
         .unwrap();
         let address = server.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok(connection) = server.accept().await {
-                tokio::spawn(async move {
-                    let _ = connection.accept().await;
-                });
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let accept_task = tokio::spawn(async move {
+            let mut shutdown_rx = shutdown_rx;
+            loop {
+                tokio::select! {
+                    incoming = server.accept() => {
+                        let Ok(connection) = incoming else { break };
+                        tokio::spawn(async move {
+                            let _ = connection.accept().await;
+                        });
+                    }
+                    _ = &mut shutdown_rx => break,
+                }
             }
+            server.close();
         });
         let bad_password = connect_client(address, "hy2.test", "nope", Some(root.clone())).await;
         assert!(matches!(bad_password, Err(Hy2Error::Auth)));
         let bad_name = connect_client(address, "other.test", "s3cret", Some(root)).await;
         assert!(matches!(bad_name, Err(Hy2Error::Tls(_))));
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, accept_task).await;
     }
 }
