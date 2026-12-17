@@ -2,7 +2,7 @@
 # format: domain<TAB>class<TAB>region
 # class: global | regional | ai
 # region: area id or - for global/ai
-# generated entries: 1771 (global=1156 regional=592 ai=23)
+# generated entries: 1772 (global=1156 regional=592 ai=24)
 # sources: unlock/all.txt + geosite + Rules Domain + 1-stream
 0c86e2d1-madman-com-au.akamaized.net	regional	au
 10.com.au	regional	au
@@ -1313,6 +1313,7 @@ openaiassets.blob.core.windows.net	ai	-
 openaicom-api-bdcpf8c6d2e9atf6.z01.azurefd.net	ai	-
 openaicom.imgix.net	ai	-
 openaicomproductionae4b.blob.core.windows.net	ai	-
+openaifoundation.org	ai	-
 openaimerge.com	ai	-
 optus.com.au	regional	au
 optusdigital.com	regional	au
