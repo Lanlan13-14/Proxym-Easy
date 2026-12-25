@@ -2,7 +2,7 @@
 # format: domain<TAB>class<TAB>region
 # class: global | regional | ai
 # region: area id or - for global/ai
-# generated entries: 1772 (global=1156 regional=592 ai=24)
+# generated entries: 1773 (global=1157 regional=592 ai=24)
 # sources: unlock/all.txt + geosite + Rules Domain + 1-stream
 0c86e2d1-madman-com-au.akamaized.net	regional	au
 10.com.au	regional	au
@@ -1414,6 +1414,7 @@ redditmedia.com	global	-
 redditspace.com	global	-
 redditstatic.com	global	-
 redditstatus.com	global	-
+reddituploads.com	global	-
 registerhulu.com	global	-
 roovza-launches.appsflyersdk.com	global	-
 roovza.inapps.appsflyersdk.com	global	-
