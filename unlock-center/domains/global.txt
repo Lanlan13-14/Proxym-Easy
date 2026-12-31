@@ -43,7 +43,10 @@ ad.mobile.youku.com
 adashx.ut.youku.com
 adeventtracker.spotify.com
 admusicpic.music.126.net
+ads-api.tiktok.com
+ads-sg.tiktok.com
 ads.music.126.net
+ads.tiktok.com
 adstudio-assets.scdn.co
 adventuresbydisney.com
 adx.promo
@@ -66,6 +69,7 @@ amebame.com
 amebaownd.com
 amebaowndme.com
 ameblo.jp
+analytics-sg.tiktok.com
 analytics.163.com
 analytics.tiktok.com
 anidom.com
@@ -172,6 +176,7 @@ csgo.wmsj.cn
 cupid.iqiyi.com
 d1g1f25tn8m2e6.cloudfront.net
 d1m7jfoe9zdc1j.cloudfront.net
+d1mgq2hv32qvw2.cloudfront.net
 d1mhjrowxxagfy.cloudfront.net
 d1ndex63qxojbr.cloudfront.net
 d1oca24q5dwo6d.cloudfront.net
